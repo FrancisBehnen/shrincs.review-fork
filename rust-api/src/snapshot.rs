@@ -1,10 +1,10 @@
 //! The public snapshot (REQ-604, REQ-612, REQ-1303), the content-addressed export, the rebuild from the audit log (REQ-614), the
-//! intake page (REQ-1211), the protocol and the status. Mirrors api/src/snapshot.ts.
+//! intake page (REQ-1211), the protocol and the status.
 use crate::attestations::{all_execution_attestations, replay_execution_attestation};
 use crate::mirror_feedback::mirror_snapshot_data;
 use crate::{
     audit::{AuditRow, all_audit, audit_tail, verify_chain}, autoreview::{all_designations, replay_auto_review},
-    checker::{loader::read_content, follow_ups::{DerivedLead, derive_follow_ups, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::RepoContent},
+    checker::{envelope::{envelope, new_boundary}, loader::read_content, follow_ups::{FollowUpLeads, follow_up_leads, follow_up_views}, minisign::{MinisignKey, effective_keyring, minisign_verify_keyring, protocol_date}, model::{RecordFile, RepoContent}, text::neutralize},
     context::Ctx, controls::{mode, pauses}, db::{Args, FromRow, bind, number}, graveyard_mission::{MISALIGNMENT_SUFFIX, replay_graveyard_mission_audit, restore_misalignment_task},
     guardrail::guardrail_stats, implementers::{FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX, QUESTION_OP, QUESTION_SUFFIX, SECOND_LOOK_SUFFIX, restore_ask_task, restore_focus_synthesis_task, restore_second_look, snapshot_section}, js::{self, Utf8}, leases::{LeaseRow, lease_fields},
     ledger_reads::read_ledger_entries, people::{PersonRow, public_person}, questions::{QUEUE_OP, REVIEW_OP, question_views},
@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{params, types::Value as Sql};
 use serde_json::{Value, json};
-use std::{collections::HashMap, fs, path::Path, sync::{Arc, LazyLock, Weak}};
+use std::{collections::{HashMap, HashSet}, fs, path::Path, sync::{Arc, LazyLock, Weak}};
 
 /// The key ID of a signature that verifies.
 fn verifies(ctx: &Ctx, bytes: &[u8], signature: &str) -> Option<String> {
@@ -178,10 +178,8 @@ pub fn status_object(ctx: &Ctx) -> Res<Value> {
 }
 
 /// The follow-ups of one content. Only its records decide them, so they are derived once and not for each snapshot.
-pub struct FollowUps(pub Vec<DerivedLead>);
-
-pub fn follow_ups(repo: &RepoContent) -> Arc<FollowUps> {
-    repo.memo.get(|| FollowUps(derive_follow_ups(repo)))
+pub fn follow_ups(repo: &RepoContent) -> Arc<FollowUpLeads> {
+    follow_up_leads(repo)
 }
 
 /// The follow-ups enveloped, or only those that `target` carries or that aim at it. `boundary`: None draws one, when there is content.
@@ -220,16 +218,21 @@ struct PublicLease {
     login: Option<String>,
 }
 impl FromRow for PublicLease {
-    fn from_row(r: &crate::db::Row) -> rusqlite::Result<PublicLease> {
+    crate::no_columns!();
+    fn from_row(r: &crate::db::Row, (): &()) -> rusqlite::Result<PublicLease> {
         Ok(PublicLease {
             lease: LeaseRow {
                 id: r.get(0)?, task: r.get(1)?, slot: r.get(2)?, holder: r.get(3)?, kind: r.get(4)?, agent: r.get(5)?, issued_at: r.get(6)?, last_heartbeat_at: r.get(7)?,
                 expires_at: r.get(8)?, hard_deadline: r.get(9)?, extensions_used: r.get(10)?, points_locked: r.get(11)?, state: r.get(12)?, release_reason: r.get(13)?,
-                public_reason: r.get(14)?, ..Default::default()
+                ended_at: r.get(14)?, public_reason: r.get(15)?, ..Default::default()
             },
-            login: r.get(15)?,
+            login: r.get(16)?,
         })
     }
+}
+
+fn is_compact_token(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 32 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 /// The public projection of leases, in order of their ID, with their reserved IDs, submissions and notes. The detail (`Id`) has
@@ -244,7 +247,7 @@ pub fn read_leases(ctx: &Ctx, selection: LeaseSelection) -> Res<Vec<Value>> {
     };
     let rows = ctx.db.all::<PublicLease>(&format!(
         "SELECT l.id, l.task, l.slot, l.holder, l.kind, l.agent, l.issued_at, l.last_heartbeat_at, l.expires_at, l.hard_deadline, l.extensions_used, l.points_locked, l.state, l.release_reason,
-    l.public_reason, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder
+    l.ended_at, l.public_reason, p.login FROM leases l LEFT JOIN people p ON p.id = l.holder
     WHERE {filter} ORDER BY l.id"), [bound])?;
     if rows.is_empty() {
         return Ok(vec![]);
@@ -273,7 +276,17 @@ pub fn read_leases(ctx: &Ctx, selection: LeaseSelection) -> Res<Vec<Value>> {
             LeaseSelection::RecentSince(_) => ("lease IN (SELECT id FROM leases WHERE state = 'active')".to_owned(), crate::db::params_from_iter(vec![])),
             _ => (selected, p),
         };
-        for (lease, kind, at, content) in ctx.db.all::<(String, String, String, String)>(&format!("SELECT lease, type, at, content FROM notes WHERE {selected} ORDER BY lease, seq"), p)? {
+        let mut boundary: Option<String> = None;
+        for (lease, kind, at, content, seq, author) in ctx.db.all::<(String, String, String, String, i64, i64)>(
+            &format!("SELECT lease, type, at, content, seq, author FROM notes WHERE {selected} ORDER BY lease, seq"), p,
+        )? {
+            let clean = neutralize(&content);
+            let content = if clean != content || !is_compact_token(&clean) {
+                let boundary = boundary.get_or_insert_with(|| new_boundary(ctx));
+                envelope(ctx, &clean, &format!("{lease}#note-{seq}"), Some(author), Some(boundary.as_str()))
+            } else {
+                Value::String(clean)
+            };
             notes.entry(lease).or_default().push(json!({ "type": kind, "at": at, "content": content }));
         }
     }
@@ -281,6 +294,10 @@ pub fn read_leases(ctx: &Ctx, selection: LeaseSelection) -> Res<Vec<Value>> {
         let of = |m: &HashMap<String, Vec<String>>| m.get(&l.id).cloned().unwrap_or_default();
         let mut out = lease_fields(&l, &login.unwrap_or_default(), &of(&ids), &of(&submissions));
         out.insert("notes".into(), notes.remove(&l.id).unwrap_or_default().into());
+        // The detail reads back a terminal lease's end time; listings keep the snapshot and replay shape.
+        if matches!(selection, LeaseSelection::Id(_)) {
+            out.insert("ended_at".into(), l.ended_at.into());
+        }
         if let Some(reason) = l.public_reason.filter(|r| !r.is_empty()) {
             out.insert("public_reason".into(), reason.into());
         }
@@ -323,6 +340,108 @@ fn ledger_watermark(segments: &Object) -> (Value, Value) {
     (ledger.len().into(), ledger.last().map_or(Value::Null, |e| e["seq"].clone()))
 }
 
+/// A snapshot receipt timestamp: the full ISO-8601 instant with timezone and a real calendar date/time that the
+/// snapshot reader in `checker/src/snapshot.ts` accepts. Older or malformed rows are omitted rather than poisoning the
+/// whole snapshot for ingestion/site builds.
+pub(crate) fn is_snapshot_instant(s: &str) -> bool {
+    static ISO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$").unwrap());
+    let Some(c) = ISO.captures(s) else { return false };
+    let n = |i: usize| c[i].parse::<i64>().unwrap_or(-1);
+    let (year, month, day, hour, minute, second) = (n(1), n(2), n(3), n(4), n(5), n(6));
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month as usize - 1];
+    if day > month_days {
+        return false;
+    }
+    if &c[7] != "Z" {
+        let zone_hour = c[7][1..3].parse::<i64>().unwrap_or(99);
+        let zone_minute = c[7][4..6].parse::<i64>().unwrap_or(99);
+        if zone_hour > 23 || zone_minute > 59 {
+            return false;
+        }
+    }
+    js::parse_date(s).is_some()
+}
+
+/// Resolved recorded time for each merged review, keyed by review ID. Uses the same lookup as `tasks::derive_ctx`: the
+/// latest submission time for the reserved review ID, else the lease end or the reviewer/subject history fallback. A
+/// review with no resolved time, or whose resolved time is not a valid snapshot instant, is left out.
+///
+/// The reads are bounded to the merged review IDs and reviewers (review tables grow without bound); the snapshot
+/// builder runs this for every snapshot, and unrelated reservations or history must not be read.
+pub fn review_recorded_at(ctx: &Ctx) -> Res<Object> {
+    let Some(repo) = &ctx.repo else { return Ok(Object::new()) };
+    let mut reviews: Vec<(&RecordFile, &str)> = vec![];
+    for bundle in &repo.findings {
+        let subject = bundle.finding.id();
+        for review in &bundle.reviews {
+            if !review.id().is_empty() {
+                reviews.push((review.as_ref(), subject));
+            }
+        }
+    }
+    for review in &repo.reviews {
+        if !review.id().is_empty() {
+            reviews.push((review.as_ref(), review.str("subject").unwrap_or("")));
+        }
+    }
+    if reviews.is_empty() {
+        return Ok(Object::new());
+    }
+    let ids: Vec<&str> = reviews.iter().map(|(r, _)| r.id()).filter(|id| id.starts_with("REV-")).collect::<HashSet<_>>().into_iter().collect();
+    let mut by_review: HashMap<String, String> = HashMap::new();
+    if !ids.is_empty() {
+        let ids_json = js::stringify(&json!(ids));
+        for (id, at) in ctx.db.all::<(String, Option<String>)>(
+            "SELECT i.id, COALESCE(MAX(s.at), l.ended_at) AS recorded_at
+            FROM lease_ids i
+            JOIN leases l ON l.id = i.lease
+            LEFT JOIN submissions s ON s.lease = l.id
+            WHERE i.id LIKE 'REV-%' AND i.id IN (SELECT value FROM json_each(?))
+            GROUP BY i.id, l.id, l.ended_at",
+            [ids_json],
+        )? {
+            if let Some(at) = at.filter(|at| is_snapshot_instant(at)) {
+                let slot = by_review.entry(id).or_default();
+                if at > *slot {
+                    *slot = at;
+                }
+            }
+        }
+    }
+    let reviewers: Vec<i64> = reviews.iter().map(|(r, _)| r.authors().first().copied().unwrap_or(0)).collect::<HashSet<_>>().into_iter().collect();
+    let reviewers_json = js::stringify(&json!(reviewers));
+    let mut by_pair: HashMap<(i64, String), String> = HashMap::new();
+    for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>(
+        "SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' AND reviewer IN (SELECT value FROM json_each(?))",
+        [reviewers_json],
+    )? {
+        if !is_snapshot_instant(&at) {
+            continue;
+        }
+        let subject = subject.split('#').next().unwrap_or("").to_owned();
+        let slot = by_pair.entry((reviewer, subject)).or_default();
+        if at > *slot {
+            *slot = at;
+        }
+    }
+    let mut out = Object::new();
+    for (review, subject) in reviews {
+        let id = review.id();
+        if out.contains_key(id) {
+            continue;
+        }
+        let reviewer = review.authors().first().copied().unwrap_or(0);
+        if let Some(at) = by_review.get(id).or_else(|| by_pair.get(&(reviewer, subject.to_owned()))) {
+            out.insert(id.to_owned(), Value::String(at.clone()));
+        }
+    }
+    Ok(out)
+}
+
 /// `buildSnapshot(ctx, auditTailSize, { allTasks })`. One instant for status, lease cutoffs and time-dependent public profiles.
 /// `audit_tail_size` is 500 by default.
 pub fn build_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Res<Value> {
@@ -349,6 +468,7 @@ pub fn build_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Re
     put("research", read_research_board(ctx, None)?);
     put("guardrails", guardrail_stats(ctx)?);
     put("mirrors", mirror_snapshot_data(ctx)?);
+    put("review_recorded_at", review_recorded_at(ctx)?.into());
     Ok(out.into())
 }
 
@@ -592,10 +712,10 @@ fn replay_entry(ctx: &Ctx, row: &AuditRow) -> Res<bool> {
         }
         "ledger.post" => {
             db.run(
-                "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     d.number("seq")?, d.number("person")?, d.number("centipoints")?, d.text("event"), d.text("subject"), d.text("policy_version"), d.text("at"),
-                    Some("agent").filter(|k| d.truthy(k)).map(|k| js::stringify(&data[k])), d.number_or_null("reverses")?,
+                    Some("agent").filter(|k| d.truthy(k)).map(|k| js::stringify(&data[k])), d.number_or_null("reverses")?, d.text("reversal_reason"),
                 ],
             )?;
         }
