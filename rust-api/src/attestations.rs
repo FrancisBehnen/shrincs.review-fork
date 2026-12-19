@@ -1,8 +1,8 @@
 //! Closed-loop offline execution attestations (result-collector -> POST /internal/events -> SQLite -> auto-review -> site).
-//! Mirrors api/src/attestations.ts.
 use crate::{
     audit::{AuditEntry, AuditInput, append_audit},
     autoreview::{designation_row, prover_verified, resettle},
+    checker::{envelope::{envelope, new_boundary}, text::neutralize},
     context::Ctx,
     js,
     util::{Object, Res, invalid},
@@ -46,7 +46,8 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
 }
 
 fn normalize_check_url(raw: Option<&Value>) -> Res<Option<String>> {
-    static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^https://[^\s<>"]{1,500}$"#).unwrap());
+    // `/^https:\/\/[^\s<>"]{1,500}$/`
+    let is_url = |s: &str| s.strip_prefix("https://").is_some_and(|r| (1..=500).contains(&js::len(r)) && !r.contains(|c| js::is_space(c) || matches!(c, '<' | '>' | '"')));
     match raw {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.is_empty() => Ok(None),
@@ -55,7 +56,7 @@ fn normalize_check_url(raw: Option<&Value>) -> Res<Option<String>> {
             if trimmed.is_empty() {
                 return Ok(None);
             }
-            if !URL_RE.is_match(trimmed) {
+            if !is_url(trimmed) {
                 return invalid("check_url");
             }
             Ok(Some(trimmed.to_owned()))
@@ -66,8 +67,10 @@ fn normalize_check_url(raw: Option<&Value>) -> Res<Option<String>> {
 
 /// Ingest a signed `execution.attested` internal event from `result-collector`.
 /// Idempotent by `delivery_key` and `(object, content_hash, job_type)`.
+/// Job type and subject must match: `harness-untrusted` binds to `FND-*` evidence jobs and `crosstest` binds to
+/// `TVS-*` vector sets (adapters are not executed by the crosstest harness).
 /// In `runner_fleet_mode == "live"`, passing `lean-build`/`rocq-build` attestations matching the designated hash
-/// auto-call `prover_verified`, and passing `crosstest` attestations trigger re-settlement for `TVS-*`/`ADP-*`.
+/// auto-call `prover_verified`, and passing `crosstest` attestations trigger re-settlement for `TVS-*`.
 pub fn record_execution_attestation(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
     static OBJECT_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]+-[A-Za-z0-9-]{1,56}$").unwrap());
     static HASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{40,64}$").unwrap());
@@ -85,6 +88,14 @@ pub fn record_execution_attestation(ctx: &Ctx, ev: &Object, request_id: &str) ->
     let job_type = trimmed("job_type").to_owned();
     if !ATTESTATION_JOB_TYPES.contains(&job_type.as_str()) {
         return invalid("job_type");
+    }
+    let subject_matches_job = match job_type.as_str() {
+        "harness-untrusted" => object.starts_with("FND-"),
+        "crosstest" => object.starts_with("TVS-"),
+        _ => true,
+    };
+    if !subject_matches_job {
+        return invalid("object");
     }
     let status = trimmed("status").to_owned();
     if !ATTESTATION_STATUSES.contains(&status.as_str()) {
@@ -199,7 +210,7 @@ pub fn record_execution_attestation(ctx: &Ctx, ev: &Object, request_id: &str) ->
     Ok(out.into())
 }
 
-/// Deterministic audit replay for `execution.attested` rows (snapshot.ts rebuildFromAudit).
+/// Deterministic audit replay for `execution.attested` rows.
 pub fn replay_execution_attestation(ctx: &Ctx, e: &AuditEntry) -> Res<bool> {
     if e.op != "execution.attested" {
         return Ok(false);
@@ -264,23 +275,29 @@ pub fn has_live_passing_attestation(ctx: &Ctx, object: &str, job_type: &str, con
     )
 }
 
-/// All execution attestations for `ApiSnapshot`.
+/// All execution attestations for `ApiSnapshot`. Log excerpts are untrusted runner output and wrapped in the untrusted
+/// envelope (REQ-572, protocol Part 8) with one shared boundary per snapshot section.
 pub fn all_execution_attestations(ctx: &Ctx) -> Res<Vec<Value>> {
     let rows = ctx.db.all::<ExecutionAttestationRow>(
         "SELECT * FROM execution_attestations ORDER BY object ASC, at DESC, job_type ASC",
         [],
     )?;
-    Ok(rows.into_iter().map(|r| json!({
-        "object": r.object,
-        "content_hash": r.content_hash,
-        "job_type": r.job_type,
-        "status": r.status,
-        "exit_code": r.exit_code,
-        "duration_s": r.duration_s,
-        "toolchain_digest": r.toolchain_digest,
-        "log_excerpt": r.log_excerpt,
-        "check_url": r.check_url,
-        "at": r.at,
-        "delivery_key": r.delivery_key,
-    })).collect())
+    let boundary = (!rows.is_empty()).then(|| new_boundary(ctx));
+    Ok(rows.into_iter().map(|r| {
+        let label = format!("{}#attestation:{}", r.object, r.job_type);
+        let log_excerpt = envelope(ctx, &neutralize(&r.log_excerpt), &label, None, boundary.as_deref());
+        json!({
+            "object": r.object,
+            "content_hash": r.content_hash,
+            "job_type": r.job_type,
+            "status": r.status,
+            "exit_code": r.exit_code,
+            "duration_s": r.duration_s,
+            "toolchain_digest": r.toolchain_digest,
+            "log_excerpt": log_excerpt,
+            "check_url": r.check_url,
+            "at": r.at,
+            "delivery_key": r.delivery_key,
+        })
+    }).collect())
 }
