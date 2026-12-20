@@ -1,5 +1,4 @@
-//! The server: startup, the clients behind `Outbound`, the HTTP listener, the jobs of the workers and the shutdown. Mirrors
-//! api/src/server.ts and api/src/server-runtime.ts.
+//! The server: startup, the clients behind `Outbound`, the HTTP listener, the jobs of the workers and the shutdown.
 //!
 //! # Threads and limits
 //!
@@ -24,7 +23,7 @@
 //! connection of its own.
 use crate::{
     api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Call, Lane, Stopped, refusal}, autoreview, aws::{Lambda, system_now}, checker::loader,
-    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, Shared, open_db, open_reader},
+    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
     github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply}, http_client::{Http, Stop},
     issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{Door, at_the_door}, leases::{apply_worker_outage_grace, sweep}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
     snapshot::export_data, snapshot_service::SnapshotService, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res},
@@ -258,6 +257,7 @@ impl Server {
 
     /// The answer to a write that cannot wait any longer.
     fn busy(&self, call: &Call) -> Reply {
+        self.app.record_write_refusal();
         refusal(&call.c, turns::busy().into())
     }
 
@@ -654,7 +654,7 @@ fn clients(s: &mut Settings, stop: &Stop, hooks: &Hooks, log: &Log) -> Result<(C
             http: http.clone(), web: i.web, api, client_id: i.client_id, client_secret: i.client_secret, callback_url: format!("{}/auth/github/callback", s.config.site_origin),
             app_token: read.clone(), timeout: GITHUB_TIMEOUT,
         }),
-        issue_filer: broker.filter(|_| s.issue_filer_absence.is_none()).zip(api.clone()).map(|(broker, api)| BrokerIssueFiler { http: http.clone(), api, repo: repo.clone(), broker, timeout: ISSUE_FILER_TIMEOUT }),
+        issue_filer: broker.filter(|_| s.issue_filer_absence.is_none()).zip(api.clone()).map(|(broker, api)| BrokerIssueFiler { http: http.clone(), api, repo: repo.clone(), broker, timeout: ISSUE_FILER_TIMEOUT, mode: o.broker_reporter_mode }),
         // Needs a read credential: anonymous reads are too few to spend here.
         pull_reader: read.clone().zip(api.clone()).map(|(credential, api)| GitHubPullReader { http: http.clone(), api, repo: repo.clone(), credential, timeout: GITHUB_TIMEOUT }),
         reviewer: lambda.filter(|_| s.auto_review.is_some()),
@@ -718,12 +718,13 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         if let Some(sync) = &s.content_sync && std::fs::create_dir_all(&sync.state_dir).is_err() {
             hook("ALERT content-sync-failed {\"msg\":\"content-sync.state_dir_unavailable\"}");
         }
-        let writer = open_db(Some(&s.db_path)).map_err(shown)?;
+        let writer = open_db_with(Some(&s.db_path), DbOptions { wal_autocheckpoint: s.sqlite_wal_autocheckpoint }).map_err(shown)?;
         // More than cores: some of them wait while another makes an index that all of them need.
         let readers = 2 * std::thread::available_parallelism().map_or(4, usize::from);
         let reader = || open_reader(&s.db_path).map_err(shown);
         let doors = (0..DOORS).map(|_| reader()).collect::<Result<_, _>>()?;
-        let content = Content { policy: loader::load_policy(root)?.into(), governance: loader::load_governance(root)?.into(), repo: None, repo_root: root.to_string_lossy().into() };
+        let (policy, governance) = loader::load_rules(root)?;
+        let content = Content { policy: policy.into(), governance: governance.into(), repo: None, repo_root: root.to_string_lossy().into() };
         let host = System { fixed_now: s.fixed_now };
         let flags = Flags {
             auto_review: s.auto_review.as_ref().map(|r| json!({ "functionName": r.function, "model": r.model, "maxInFlight": js::num(r.max_in_flight), "onResult": true, "scheduleResettle": true })),
