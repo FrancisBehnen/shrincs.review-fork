@@ -24,7 +24,9 @@ export function recordGroupSteps(contextFile: string | null): ReadonlyArray<Chec
   return [
     { name: "validate", argv: ["bun", "run", "validate", "--quiet-flags", ...(contextFile ? [`--implementer-context=${contextFile}`] : [])] },
     // `bun x` is `bunx` (ci.yml's command); the release ships bin/bun only, not the bunx alias.
-    { name: "seed-baseline", argv: ["bun", "x", "vitest", "run", "scripts/test/seed.test.ts", "scripts/test/baseline-r1.test.ts", "scripts/test/baseline-r3.test.ts", "scripts/test/baseline-r4.test.ts"] },
+    // `--configLoader native` avoids Vite writing `vitest.config.ts.timestamp-*.mjs` into the read-only batch worktree
+    // (`ReadOnlyPaths=/var/lib/shrincs-train/work` in shrincs-train-checker.service).
+    { name: "seed-baseline", argv: ["bun", "x", "vitest", "run", "--configLoader", "native", "scripts/test/seed.test.ts", "scripts/test/baseline-r1.test.ts", "scripts/test/baseline-r3.test.ts", "scripts/test/baseline-r4.test.ts"] },
   ];
 }
 
@@ -56,7 +58,7 @@ export const runStep = Effect.fn("TrainChecks.runStep")(function* (
   const start = yield* Clock.currentTimeMillis;
   const runChild = Effect.callback<StepResult>((resume) => {
     const [bin, ...args] = step.argv;
-    const child = spawn(bin!, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(bin!, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let out = "";
     const take = (b: Buffer) => {
       out = (out + b.toString("utf8")).slice(-TAIL);
@@ -82,6 +84,14 @@ export const runStep = Effect.fn("TrainChecks.runStep")(function* (
       })));
     });
     return Effect.sync(() => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+          return;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") return;
+        }
+      }
       child.kill("SIGKILL");
     });
   });

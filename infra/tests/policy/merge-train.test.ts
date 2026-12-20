@@ -115,7 +115,7 @@ describe("merge-train host: private, no ingress, no secret", () => {
 
   it("writes its public status only under data/api/merge-train/ of the site bucket", () => {
     const doc = iamDoc(MT, "train");
-    expect(doc).toMatch(/sid\s+= "StatusDocuments"\s+actions\s+= \["s3:PutObject"\]\s+resources = \["arn:aws:s3:::\$\{var\.site_bucket_name\}\/data\/api\/merge-train\/\*"\]/);
+    expect(doc).toMatch(/sid\s+= "StatusDocuments"\s+actions\s+= \["s3:PutObject"\]\s+resources = \["arn:aws:s3:::\$\{var\.site_bucket_name\}\/data\/api\/merge-train\/\*\.json"\]/);
     expect([...doc.matchAll(/"s3:[A-Za-z]+"/g)].map((m) => m[0]).sort()).toEqual(['"s3:GetObject"', '"s3:PutObject"']);
   });
 
@@ -142,13 +142,19 @@ describe("merge-train checker isolation (train-host)", () => {
     expect(checker).toMatch(/^IPAddressAllow=localhost$/m);
     expect(checker).toMatch(/^InaccessiblePaths=[^\n]*\/var\/lib\/shrincs-train\/mirror\.git/m);
     expect(checker).toMatch(/^InaccessiblePaths=[^\n]*\/etc\/shrincs/m);
+    expect(checker).toMatch(/^PrivateNetwork=yes$/m);
+    expect(checker).toMatch(/^ReadOnlyPaths=[^\n]*\/var\/lib\/shrincs-train\/work\b/m);
+    expect(checker).not.toMatch(/^ReadWritePaths=[^\n]*\/var\/lib\/shrincs-train\/work\b/m);
+    expect(checker).toMatch(/^Environment=SHRINCS_VITEST_CACHE_DIR=\/var\/lib\/shrincs-validate\/vitest-cache$/m);
+    expect(checker).toMatch(/^Group=shrincs-work$/m);
     expect(checker).toMatch(/^SupplementaryGroups=shrincs-work$/m);
     expect(checker).toMatch(/^Requires=shrincs-train-firewall\.service$/m);
     expect(checker).not.toMatch(/EnvironmentFile/);
   });
 
-  it("train.nft rejects every non-loopback packet of the checker user", () => {
-    expect(nft).toMatch(/meta skuid "shrincs-validate" oifname != "lo" counter reject/);
+  it("train.nft rejects every packet (including loopback) of the checker user", () => {
+    expect(nft).toMatch(/meta skuid "shrincs-validate" counter reject/);
+    expect(nft).not.toMatch(/oifname != "lo"/);
   });
 
   it("the daemon runs unprivileged with the usual hardening", () => {
@@ -156,9 +162,18 @@ describe("merge-train checker isolation (train-host)", () => {
     for (const k of ["NoNewPrivileges=yes", "ProtectSystem=strict", "CapabilityBoundingSet=", "PrivateTmp=yes"]) expect(daemon).toMatch(new RegExp(`^${k}$`, "m"));
   });
 
-  it("install.sh refuses secrets in train.env and never starts the checker without the firewall", () => {
+  it("install.sh refuses secrets in train.env, never starts the checker without the firewall, and prunes old releases and stale worktrees", () => {
     expect(install).toMatch(/\(TOKEN\|SECRET\|PRIVATE_KEY\|PASSWORD\)/);
     expect(install).toMatch(/systemctl restart shrincs-train-firewall\.service \|\| die/);
     expect(install).toMatch(/must not be in group \$TRAIN_USER/);
+    expect(install).toContain("pruning old release");
+    expect(install).toContain("CURRENT_NAME=");
+    expect(install).toContain("prune_stale_worktrees");
+    expect(install).toContain("! -name 'batch-current'");
+  });
+
+  it("sizes daemon and checker cgroup memory limits for production headroom on the 8 GiB train host", () => {
+    expect(daemon).toMatch(/^MemoryMax=4400M$/m);
+    expect(checker).toMatch(/^MemoryMax=5500M$/m);
   });
 });
