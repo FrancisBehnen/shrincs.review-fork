@@ -1,5 +1,6 @@
 //! A fake service on 127.0.0.1, and content to import. Nothing here leaves the machine: `Base::parse` refuses every other address.
 #![allow(dead_code)]
+pub mod api;
 use serde_json::{Value, json};
 use shrincs_api::{
     checker::loader, context::{ApiConfig, ApiSecrets, App, CallError, Content, DiskLoader, Flags, Host, Outbound}, db::{Db, Shared, open_db}, http_client::{Base, Http}, js, tasks::import_repo,
@@ -180,7 +181,7 @@ pub fn checkout() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
 }
 pub fn fixture() -> PathBuf {
-    checkout().join("api/test/fixtures/repo")
+    checkout().join("rust-api/tests/fixtures/repo")
 }
 pub fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to.parent().unwrap()).unwrap();
@@ -239,11 +240,18 @@ pub struct Env {
 impl Env {
     /// The fixture's content, imported into a database in memory.
     pub fn new() -> Env {
-        let root = fixture();
-        let repo = Arc::new(loader::load_repo(&root).unwrap());
-        let content = Content { policy: loader::load_policy(checkout()).unwrap().into(), governance: loader::load_governance(&root).unwrap().into(), repo: Some(repo.clone()), repo_root: root.to_str().unwrap().into() };
-        let clock = Arc::new(AtomicI64::new(NOW));
-        let app = Arc::new(App::new(Box::new(Clock(clock.clone())), Box::new(Nobody), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        Env::with(&fixture(), Box::new(Nobody))
+    }
+    /// Other content, and somebody who answers for GitHub.
+    pub fn with(root: &Path, outbound: Box<dyn Outbound>) -> Env {
+        Env::at(root, outbound, NOW)
+    }
+    pub fn at(root: &Path, outbound: Box<dyn Outbound>, now: i64) -> Env {
+        let repo = Arc::new(loader::load_repo(root).unwrap());
+        let content = Content { policy: loader::load_policy(checkout()).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: Some(repo.clone()), repo_root: root.to_str().unwrap().into() };
+        let clock = Arc::new(AtomicI64::new(now));
+        let app = Arc::new(App::new(Box::new(Clock(clock.clone())), outbound, Box::new(DiskLoader), ApiConfig { admin_http_controls: true, ..Default::default() },
+            ApiSecrets { internal_hmac_key: "hmac".into(), address_hash_key: "addr".into(), bot_request_key: "bot".into(), ..ApiSecrets::default() }, Flags::default(), content));
         let db = open_db(None).unwrap();
         import_repo(&app.ctx(Db::hold(&db)), "startup", "system:import", Some(repo), true).unwrap();
         Env { app, db, clock }
@@ -261,6 +269,16 @@ impl Env {
     pub fn syncs(&self) -> Vec<Value> {
         self.rows("SELECT object, new_state, reason, json_extract(data, '$.detail') AS detail FROM audit WHERE op = 'content.sync' ORDER BY seq")
     }
+}
+/// One hash over every row of every table, in rowid order: equal for two databases with the same rows.
+pub fn hash_of_all_tables(db: &Db) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for table in db.all::<String>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", []).unwrap() {
+        hash.update(table.as_bytes());
+        hash.update(serde_json::to_vec(&db.all::<Value>(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"), []).unwrap()).unwrap());
+    }
+    format!("{:x}", hash.finalize())
 }
 pub fn failed(object: &str, reason: &str, detail: Option<&str>) -> Value {
     json!({ "object": object, "new_state": "failed", "reason": reason, "detail": detail })
