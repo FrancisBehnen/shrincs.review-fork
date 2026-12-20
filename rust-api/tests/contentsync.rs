@@ -1,5 +1,4 @@
-//! Content sync (ADR 0031): fetch, verify, import, swap; keep the last good content on any failure. The cases are those of
-//! api/test/contentsync.test.ts, contentsync-effect and contentsync-errors.
+//! Content sync (ADR 0031): fetch, verify, import, swap; keep the last good content on any failure.
 mod common;
 use common::{Answer, Env, Fake, Temp, content_tree, failed, fixture, ok, status, tar_of, tarball, wait};
 use futures_util::{FutureExt, future::BoxFuture};
@@ -173,7 +172,10 @@ async fn imports_the_latest_main_then_swaps_current() {
     assert_eq!((entry["prior_state"].as_str(), entry["request_id"].as_str(), entry["actor"].as_str()), (Some(A), Some("content-sync"), Some("system:content-sync")));
     let line = js::parse(&s.lines()[0]).unwrap();
     assert_eq!((line["msg"].as_str(), line["imported"].as_i64()), (Some("content-sync.imported"), Some(1)));
-    assert!(line["duration_ms"].is_number() && line["memory_mib"]["loaded"]["rss"].as_u64().unwrap() > 0);
+    let rss = line["memory_mib"]["loaded"]["rss"].as_u64().unwrap();
+    // resident_mib reads Linux's /proc/self/status and reports zero without it.
+    if cfg!(target_os = "linux") { assert!(rss > 0) } else { assert_eq!(rss, 0) }
+    assert!(line["writer_ms"].as_u64().unwrap() <= line["duration_ms"].as_u64().unwrap());
 }
 
 #[tokio::test]
@@ -244,7 +246,9 @@ async fn refuses_bad_content() {
     for (name, tar, message, reason) in cases {
         s.f.tar(B, tar);
         let out = s.sync.sync(None).await;
-        assert!(error(&out).starts_with(message), "{name}: {out:?}");
+        // BSD tar accepts an empty input, so the top-directory check rejects it instead.
+        let empty = name == "nothing" && error(&out) == "tarball must have one top directory, got 0";
+        assert!(empty || error(&out).starts_with(message), "{name}: {out:?}");
         s.untouched();
         assert_eq!(s.names(), [""; 0], "{name}");
         assert_eq!(s.env.syncs().last(), Some(&failed(B, reason, None)), "{name}");
@@ -607,6 +611,8 @@ async fn reclaims_only_the_workspaces_of_dead_processes() {
     symlink(s.tmp.join("target"), s.state(&keep[8])).unwrap();
     fs::write(s.state(&keep[9]), "keep").unwrap();
     assert_eq!(s.sync.sync(None).await.status(), "unchanged");
+    // Without procfs we cannot establish that a workspace owner has exited.
+    if !Path::new("/proc/self").exists() { keep.extend(stale); }
     keep.sort();
     assert_eq!(s.names(), keep);
     assert_eq!(fs::read_to_string(s.tmp.join("target/keep")).unwrap(), "untouched");
@@ -666,4 +672,40 @@ async fn what_waits_runs_before_what_comes_later() {
     let begun = |sha: &str| t.f.calls.lock().unwrap().contains(&format!("commit {sha}"));
     wait(|| pushed.load(Ordering::SeqCst) >= 100 && begun(B) && begun(C) && !t.sync.is_busy()).await;
     assert_eq!(t.sync.current_sha().as_deref(), Some(C), "{:?}", t.f.calls.lock().unwrap());
+}
+
+#[tokio::test]
+async fn tarball_download_and_extraction_enforce_size_entry_and_symlink_caps() {
+    // 1. Download byte cap rejects oversized tarballs (both via Content-Length and streamed chunks).
+    let f = Fake::new(|_| Answer::Http(200, vec![], vec![0u8; 2048])).await;
+    let mut fetcher = GitHubContentFetcher::new(f.http(), f.at(), "o/r", None, Duration::from_secs(10));
+    fetcher.max_tarball_bytes = 1024;
+    let t = Temp::new();
+    let err = fetcher.tarball_to_file(B, &t.join("big.tgz"), &Stop::default()).await.unwrap_err();
+    assert_eq!(err.message, format!("tarball/{B}: tarball too large"));
+
+    // 2. Symlink inside tarball is rejected before extraction.
+    let sym_dir = Temp::new();
+    content_tree(&sym_dir.join("t"), None);
+    symlink("/etc/passwd", sym_dir.join("t/evil-link")).unwrap();
+    let sym_tar = tar_of(&sym_dir.join("t"), &format!("o-r-{}", &B[..7]));
+    let s = setup();
+    s.f.head(B, DATE);
+    s.f.tar(B, sym_tar);
+    let out = s.sync.sync(None).await;
+    assert_eq!(error(&out), "tar: unsupported archive entry type");
+    s.untouched();
+
+    // 3. Entry-count and extracted-byte caps in validate_tar_gz reject archives above configured bounds.
+    let good_path = t.join("good.tgz");
+    fs::write(&good_path, tarball(None, B)).unwrap();
+    assert!(shrincs_api::contentsync::validate_tar_gz(&good_path, 1000, 10 * 1024 * 1024, &Stop::default()).is_ok());
+    assert_eq!(
+        shrincs_api::contentsync::validate_tar_gz(&good_path, 1, 10 * 1024 * 1024, &Stop::default()).unwrap_err().message,
+        "tar: too many archive entries",
+    );
+    assert_eq!(
+        shrincs_api::contentsync::validate_tar_gz(&good_path, 1000, 1, &Stop::default()).unwrap_err().message,
+        "tar: extracted archive too large",
+    );
 }
