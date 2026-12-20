@@ -25,7 +25,7 @@ export interface BranchInfo {
 const SEQ = (p: string) => `${p}-\\d{6,}`;
 const LEASE = `(?:LSE-)?(\\d+)`;
 /**
- * The standing unsolicited-finding task's ID is this literal, not a `TASK-` number (api/src/tasks.ts `UNSOLICITED`,
+ * The standing unsolicited-finding task's ID is this literal, not a `TASK-` number (rust-api/src/tasks.rs `UNSOLICITED`,
  * the finding schema's `task:`). Its template names the branch `t/<TASK-id>/<lease-number>/<FND-id>` and the trailer
  * `Task: <TASK-id>`, so a finding PR under such a lease uses the literal in both places (issue 767).
  */
@@ -352,14 +352,15 @@ export function checkTreeEntries(files: PrFile[], opts: { allowExecutable?: bool
 /** Extra platform paths of REQ-701 that are not in policy/paths.yaml's `platform` list. */
 const EXTRA_PLATFORM = [
   "proofs/**/lakefile*", "proofs/**/lake-manifest.json", "proofs/**/lean-toolchain", "proofs/**/flake.*",
-  "proofs/**/_CoqProject", "proofs/**/dune*", "proofs/**/Makefile*", "proofs/**/*.opam",
+  "proofs/**/_CoqProject", "proofs/**/_RocqProject", "proofs/**/dune*",
+  "proofs/**/Makefile*", "proofs/**/makefile", "proofs/**/GNUmakefile", "proofs/**/*.opam",
 ];
 
 /** Exact paths an orchestrator proposal PR may create (mirrors orchestrator/executor.ts pathAllowed). */
 const ORCHESTRATOR_PATHS = ["tasks/proposals/**", "leads/proposals/**", "graph/proposals/**", "findings/FND-*/notes/**"];
 
 function isUnsafePath(p: string): boolean {
-  return !p || p.startsWith("/") || p.includes("\\") || p.includes("//") || p.split("/").some((s) => s === "" || s === "." || s === "..");
+  return !p || /[\p{Cc}\\]/u.test(p) || p.split("/").some((s) => s === "" || s === "." || s === "..");
 }
 
 /** Root files (`/*`) and every platform path need a human maintainer (REQ-701, REQ-753). */
@@ -541,12 +542,22 @@ export function checkGraveyardTaskRequired(
 }
 
 const TASK_BOUND_RECORD_RE = /^(?:findings\/FND-[^/]+\/finding\.md|findings\/coverage\/COV-[^/]+\.md|graveyard\/GRV-[^/]+\.md|web\/dossiers\/DOS-[^/]+\.md)$/;
+const COV_LEASE_RE = /^COV-(?:LSE-)?(\d+)$/;
+
+/** Embedded lease ID of a `COV-<digits>` or `COV-LSE-<digits>` coverage identifier, normalised to `LSE-` form. */
+function covLease(s: string): string | undefined {
+  const m = COV_LEASE_RE.exec(s);
+  return m ? leaseId(m[1] ?? "") : undefined;
+}
 
 /**
- * A new finding, coverage or graveyard record answers the task of the branch it comes on. Its front-matter `task`
- * (and a graveyard `subject` naming a task) must be that task: settlement pays follow-up credit to the task's asker
- * and marks single-answer tasks answered from these fields, so pointing them at any other open task would retire it
- * or mint credit for it.
+ * A new finding, coverage, graveyard or dossier record answers the task and lease of the branch it comes on. Its
+ * front-matter `task` (and a graveyard `subject` naming a task) must be that task: settlement pays follow-up credit
+ * to the task's asker and marks single-answer tasks answered from these fields, so pointing them at any other open
+ * task would retire it or mint credit for it. When the record also names a `lease`, that must be the branch's lease:
+ * the prior-work citation check exempts records of the same lease, so naming an earlier record's lease would switch
+ * that requirement off. The `lease` field is optional on graveyard and dossier records, so an omitted value is left
+ * to the schema; only added records are checked, keeping merged legacy records valid.
  */
 export function checkRecordTaskBinding(branch: BranchInfo | undefined, files: PrFile[], contents: Record<string, string> | undefined): Issue[] {
   if (!branch?.task || !contents) return [];
@@ -577,6 +588,31 @@ export function checkRecordTaskBinding(branch: BranchInfo | undefined, files: Pr
     for (const v of named) {
       if (String(v) !== branch.task) {
         out.push(err(f.path, "record.task-mismatch", `this record names task ${String(v)}, but the branch is for ${branch.task}`));
+      }
+    }
+    if (branch.lease) {
+      if (typeof data.lease === "string" && data.lease !== "" && data.lease !== branch.lease) {
+        out.push(err(f.path, "record.lease-mismatch", `this record names lease ${data.lease}, but the branch is for ${branch.lease}`));
+      }
+      // #58386: bind newly added coverage record filename and front-matter `id` (`COV-<digits>` or `COV-LSE-<digits>`)
+      // to the PR branch's lease so two deliverable PRs cannot collide on the same `findings/coverage/COV-*.md` path.
+      if (f.path.startsWith("findings/coverage/")) {
+        const stem = f.path.slice("findings/coverage/".length, -".md".length);
+        const pathLease = covLease(stem);
+        const covId = typeof data.id === "string" ? data.id : undefined;
+        const idLease = covId ? covLease(covId) : undefined;
+        const pathBad = pathLease !== undefined && pathLease !== branch.lease;
+        const idBad = idLease !== undefined && idLease !== branch.lease;
+        if (pathBad && idBad && stem === covId) {
+          out.push(err(f.path, "record.lease-mismatch", `coverage record ${stem} names lease ${pathLease}, but the branch is for ${branch.lease}`));
+        } else {
+          if (pathBad) {
+            out.push(err(f.path, "record.lease-mismatch", `coverage filename ${stem}.md names lease ${pathLease}, but the branch is for ${branch.lease}`));
+          }
+          if (idBad) {
+            out.push(err(f.path, "record.lease-mismatch", `coverage id ${covId} names lease ${idLease}, but the branch is for ${branch.lease}`));
+          }
+        }
       }
     }
   }

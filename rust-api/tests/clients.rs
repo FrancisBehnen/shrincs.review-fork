@@ -1,12 +1,11 @@
-//! The clients of GitHub and AWS against fake servers on 127.0.0.1. The cases are those of api/test/github.test.ts,
-//! github-auth-effect, issuefiler, issuefiler-effect, broker-token-effect, pr-reconcile and contentsync-fetch.
+//! The clients of GitHub and AWS against fake servers on 127.0.0.1.
 mod common;
 use common::{Answer, Fake, ok, status, wait};
 use futures_util::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
 use shrincs_api::{
     aws::{KeySource, Keys, Lambda}, context::CallError, contentsync::{CommitInfo, ContentFetcher, GitHubContentFetcher}, github::HttpGitHubClient, http_client::{Base, Http, Stop},
-    issuefiler::{Broker, BrokerIssueFiler, Invoker, MAX_OPEN_ISSUE_PAGES, ReadCredential}, pr_reconcile::GitHubPullReader,
+    issuefiler::{Broker, BrokerIssueFiler, BrokerReporterMode, Invoker, MAX_OPEN_ISSUE_PAGES, ReadCredential}, pr_reconcile::GitHubPullReader,
 };
 use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
 
@@ -173,7 +172,7 @@ async fn one_deadline_covers_the_answer_and_its_body_and_closes_the_connection()
     }
 }
 
-/// What Bun 1.4.5 gives for the same broken servers (scratch script, see PORTING.md).
+/// What Bun 1.4.5 gives for the same broken servers.
 #[tokio::test]
 async fn broken_connections() {
     let cut = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"sha\"".to_vec();
@@ -291,7 +290,7 @@ async fn a_credential_that_never_comes_is_bounded_and_not_named() {
 
 const REPO: &str = "shrincsnet/shrincs.review";
 fn filer(f: &Fake, a: &Arc<Asked>) -> BrokerIssueFiler {
-    BrokerIssueFiler { http: f.http(), api: f.at(), repo: REPO.into(), broker: broker(a, LONG), timeout: LONG }
+    BrokerIssueFiler { http: f.http(), api: f.at(), repo: REPO.into(), broker: broker(a, LONG), timeout: LONG, mode: BrokerReporterMode::InstallationToken }
 }
 fn reason(r: Result<Value, CallError>) -> String {
     match r { Err(CallError::Other(e)) => e["message"].as_str().unwrap().to_owned(), Err(CallError::Pending) => "pending".into(), _ => panic!("no refusal") }
@@ -303,14 +302,15 @@ impl Done for Result<Value, CallError> {
 
 #[tokio::test]
 async fn searches_files_and_comments() {
-    let issue = json!({ "number": 7, "html_url": "u7", "title": "Bug", "labels": [{ "name": "bug" }, "plain", {}] });
+    let marker = "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=bug -->";
+    let issue = json!({ "number": 7, "html_url": "u7", "title": "Bug", "labels": [{ "name": "bug" }, "plain", {}], "body": format!("Details\n\n{marker}\n") });
     let mut pull = issue.clone();
     pull["pull_request"] = json!({});
     let (a, list) = (minting(), json!([pull, issue]));
     let f = Fake::new(move |r| if r.method == "GET" { ok(list.clone()) } else if r.path.ends_with("/comments") { ok(json!({ "html_url": "c1" })) } else { ok(json!({ "number": 42, "html_url": "u42", "more": 1 })) }).await;
     let c = filer(&f, &a);
     assert_eq!(c.call("hasIssuesWrite", &[], None).await.done(), json!(true));
-    assert_eq!(c.call("searchOpenBugs", &[], None).await.done(), json!([{ "number": 7, "url": "u7", "title": "Bug", "labels": ["bug", "plain", ""] }]));
+    assert_eq!(c.call("searchOpenBugs", &[], None).await.done(), json!([{ "number": 7, "url": "u7", "title": "Bug", "labels": ["bug", "plain", ""], "body": marker }]));
     c.call("searchOpenIssues", &[json!("enhancement")], None).await.done();
     assert_eq!(c.call("create", &[json!("T"), json!("B"), json!(["bug"])], None).await.done(), json!({ "number": 42, "url": "u42" }));
     assert_eq!(c.call("comment", &[json!(7), json!("+1")], None).await.done(), json!({ "url": "c1" }));
@@ -394,6 +394,52 @@ async fn a_refused_write_is_not_retried_and_the_deadline_ends_it() {
     // A deadline that has passed sends nothing.
     assert_eq!(post(Some(Instant::now())).await, "pending");
     assert_eq!(f.requests().len(), 5);
+}
+
+#[tokio::test]
+async fn reporter_mode_uses_action_scoped_broker_calls_without_direct_github_requests() {
+    let calls: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = calls.clone();
+    struct ReporterInvoker(Arc<Mutex<Vec<Value>>>);
+    impl Invoker for ReporterInvoker {
+        fn invoke(&self, function: &str, payload: Value) -> BoxFuture<'static, Result<Value, String>> {
+            assert_eq!(function, "broker-reporter");
+            self.0.lock().unwrap().push(payload.clone());
+            let action = payload["action"].as_str().unwrap_or("").to_owned();
+            async move {
+                match action.as_str() {
+                    "capabilities" => Ok(json!({ "issues_write": true })),
+                    "search-open-issues" => Ok(json!({ "issues": [{ "number": 9, "html_url": "u9", "title": "Bug: x", "labels": ["bug"] }] })),
+                    "create-issue" => Ok(json!({ "number": 42, "html_url": "https://github.com/shrincsnet/shrincs.review/issues/42" })),
+                    "comment-issue" => Ok(json!({ "html_url": "https://github.com/shrincsnet/shrincs.review/issues/9#issuecomment-1" })),
+                    other => Err(format!("unexpected action {other}")),
+                }
+            }.boxed()
+        }
+    }
+    let f = Fake::new(|_| status(500)).await;
+    let c = BrokerIssueFiler {
+        http: f.http(),
+        api: f.at(),
+        repo: REPO.into(),
+        broker: Arc::new(Broker::new(Arc::new(ReporterInvoker(seen)), "broker-reporter", LONG)),
+        timeout: LONG,
+        mode: BrokerReporterMode::Reporter,
+    };
+    assert_eq!(c.call("hasIssuesWrite", &[], None).await.done(), json!(true));
+    assert_eq!(c.call("searchOpenBugs", &[], None).await.done(), json!([{ "number": 9, "url": "u9", "title": "Bug: x", "labels": ["bug"] }]));
+    assert_eq!(
+        c.call("create", &[json!("Title"), json!("Body"), json!(["kind:platform", "bug"])], None).await.done(),
+        json!({ "number": 42, "url": "https://github.com/shrincsnet/shrincs.review/issues/42" }),
+    );
+    assert_eq!(
+        c.call("comment", &[json!(9), json!("+1")], None).await.done(),
+        json!({ "url": "https://github.com/shrincsnet/shrincs.review/issues/9#issuecomment-1" }),
+    );
+    // Zero direct GitHub HTTP requests were made and no raw token was ever requested.
+    assert!(f.requests().is_empty());
+    let actions: Vec<String> = calls.lock().unwrap().iter().map(|v| v["action"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(actions, ["capabilities", "search-open-issues", "create-issue", "comment-issue"]);
 }
 
 // ---- pull requests --------------------------------------------------------------------------------------------------------------------
