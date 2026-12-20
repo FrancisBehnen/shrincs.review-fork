@@ -1,5 +1,5 @@
 //! Automatic AI review and designation (ADR 0035). The API owns the queue, the hard budget, the designation and its
-//! effect; a Lambda makes the model call. Mirrors api/src/autoreview.ts.
+//! effect; a Lambda makes the model call.
 //!
 //! An import of main enqueues one job per object and content hash; the first import after enabling records the backlog
 //! without queueing it (`backfill` queues that). A sweep dispatches: it reserves the per-item worst case against the day and
@@ -31,6 +31,7 @@ use indexmap::IndexMap;
 use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{params, types::Value as Sql};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 
@@ -124,6 +125,26 @@ pub fn hash_record(r: &RecordFile) -> String {
     sha256(text)
 }
 
+/// Record hashes of findings and nodes, computed before the writer is taken (record text is pure content).
+struct PreparedRecordHashes {
+    findings: Box<[String]>,
+    nodes: Box<[String]>,
+}
+
+pub fn prepare_content_for_autoreview(repo: &RepoContent) {
+    repo.memo.set(PreparedRecordHashes {
+        findings: repo.findings.iter().map(|b| hash_record(&b.finding)).collect::<Vec<_>>().into_boxed_slice(),
+        nodes: repo.nodes.iter().map(|n| hash_record(n)).collect::<Vec<_>>().into_boxed_slice(),
+    });
+}
+
+fn prepared_record_hashes(repo: &RepoContent) -> Arc<PreparedRecordHashes> {
+    repo.memo.get(|| PreparedRecordHashes {
+        findings: repo.findings.iter().map(|b| hash_record(&b.finding)).collect::<Vec<_>>().into_boxed_slice(),
+        nodes: repo.nodes.iter().map(|n| hash_record(n)).collect::<Vec<_>>().into_boxed_slice(),
+    })
+}
+
 /// Hash of a finding's own record (path, front matter, body), without its reviews: the content a designation judged.
 pub fn finding_content_hash(b: &FindingBundle) -> String {
     hash_record(&b.finding)
@@ -140,7 +161,10 @@ fn finding_hash(repo: Option<&RepoContent>, id: &str) -> Option<String> {
         return Some(h.clone());
     }
     let (_, last) = *finding_index(repo).0.get(id)?;
-    let h = finding_content_hash(&repo.findings[last]);
+    let h = match repo.memo.peek::<PreparedRecordHashes>() {
+        Some(prepared) => prepared.findings.get(last).cloned(),
+        None => None,
+    }.unwrap_or_else(|| finding_content_hash(&repo.findings[last]));
     hashes.0.lock().insert(id.to_owned(), h.clone());
     Some(h)
 }
@@ -457,28 +481,44 @@ fn candidates(ctx: &Ctx, repo: &RepoContent) -> Res<Vec<Candidate>> {
     // One context for the whole pass: it only reads, so the people and lease lookups behind it cannot change midway.
     let base = memoized_reads(derive_ctx_without_designations(ctx, ctx.repo.as_ref()));
     let dctx = DeriveContext { require_final_auto_review: min_swarm > 0.0, ..base.clone() };
+    let hashes = prepared_record_hashes(repo);
     let mut out = vec![];
-    for b in &repo.findings {
-        let state = derive_finding(b, &dctx)?.state;
-        let open = ["in-review", "reopened", "contested", "escalated-review"].contains(&state.as_str());
-        let swarm = counted_swarm_reviews(b, &base)?;
+    for (i, b) in repo.findings.iter().enumerate() {
+        let outcome = derive_finding(b, &dctx)?;
+        let state = outcome.state.as_str();
+        let open = ["in-review", "reopened", "contested", "escalated-review"].contains(&state);
+        // The same counted reviews as `counted_swarm_reviews(b, &base)`, without classifying every review twice.
+        let swarm = if b.reviews.is_empty() {
+            Vec::new()
+        } else {
+            let counted: FxHashSet<&str> = outcome.reviews.iter().filter(|r| r.counted).map(|r| r.id.as_str()).collect();
+            let mut reviews: Records = b.reviews.iter().filter(|r| counted.contains(r.id())).cloned().collect();
+            reviews.sort_by(|a, b| locale_cmp(a.id(), b.id()));
+            reviews
+        };
         // Owner decision 2026-12-13: for findings, wait until at least `auto_review_min_swarm_reviews` (2) counted
         // independent swarm reviews have merged before enqueueing Claude to review the cumulative reviews and classify.
         if min_swarm > 0.0 && open && (swarm.len() as f64) < min_swarm {
             continue;
         }
-        out.push(Candidate { kind: "finding", object: b.finding.id().to_owned(), hash: hash_finding_with_reviews(b, &swarm), open });
+        let hash = if swarm.is_empty() {
+            hashes.findings.get(i).cloned().unwrap_or_else(|| hash_record(&b.finding))
+        } else {
+            hash_finding_with_reviews(b, &swarm)
+        };
+        out.push(Candidate { kind: "finding", object: b.finding.id().to_owned(), hash, open });
     }
-    let mut by_subject: HashMap<&str, Records> = HashMap::new();
+    let mut by_subject: FxHashMap<&str, Records> = FxHashMap::default();
     for r in &repo.reviews {
         if let Some(subject) = r.str("subject") {
             by_subject.entry(subject).or_default().push(r.clone());
         }
     }
-    for n in &repo.nodes {
+    for (i, n) in repo.nodes.iter().enumerate() {
         let Some(id) = n.str("id") else { continue };
         let status = derive_node_status(n, by_subject.get(id).map_or(&[][..], Vec::as_slice), &dctx, &[], &[])?;
-        out.push(Candidate { kind: "object", object: id.to_owned(), hash: hash_record(n), open: status == "draft" });
+        let hash = hashes.nodes.get(i).cloned().unwrap_or_else(|| hash_record(n));
+        out.push(Candidate { kind: "object", object: id.to_owned(), hash, open: status == "draft" });
     }
     Ok(out)
 }
@@ -492,15 +532,21 @@ pub fn enqueue_from_import(ctx: &Ctx, repo: &RepoContent, request_id: &str) -> R
     if runtime(ctx).is_none() {
         return Ok(out);
     }
-    let first = ctx.db.count("SELECT COUNT(*) AS n FROM auto_review_jobs", [])? == 0;
+    // One read of the existing (object, content_hash) pairs instead of one point query per finding and node.
+    let mut existing: FxHashMap<Box<str>, FxHashSet<Box<str>>> = FxHashMap::default();
+    for (object, hash) in ctx.db.all::<(String, String)>("SELECT object, content_hash FROM auto_review_jobs", [])? {
+        existing.entry(object.into_boxed_str()).or_default().insert(hash.into_boxed_str());
+    }
+    let first = existing.is_empty();
     let now = ctx.now_iso();
     for c in candidates(ctx, repo)? {
-        if ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE object = ? AND content_hash = ?", [&c.object, &c.hash])? {
+        if existing.get(c.object.as_str()).is_some_and(|hashes| hashes.contains(c.hash.as_str())) {
             continue;
         }
         let state = if !c.open { "skipped" } else if first { "backlog" } else { "queued" };
         let id = format!("ARJ-{}", ctx.random_uuid());
         ctx.db.run(INSERT_JOB, params![id, c.kind, c.object, c.hash, state, now, now])?;
+        existing.entry(c.object.clone().into_boxed_str()).or_default().insert(c.hash.clone().into_boxed_str());
         match state {
             "queued" => {
                 out.queued += 1;
@@ -615,6 +661,29 @@ fn first_author(r: &RecordFile) -> Option<i64> {
     js::integer(r.get("authors").and_then(|a| a.get(0)))
 }
 
+/// Page numbers mentioned in a PDF pin's `symbol` (`"(pp. 7-8, 12)"`, `"p. 109"`), as a sorted comma-separated list.
+fn page_hints_for_pdf(symbol: &str) -> Option<String> {
+    static HINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:pp?|pages?)\.?\s*(\d+(?:\s*[-\x{2013}\x{2014}]\s*\d+)?(?:\s*(?:,|and|;)\s*\d+(?:\s*[-\x{2013}\x{2014}]\s*\d+)?)*)").unwrap()
+    });
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)(?:\s*[-\x{2013}\x{2014}]\s*(\d+))?").unwrap());
+    let mut pages = std::collections::BTreeSet::new();
+    for caps in HINT.captures_iter(symbol) {
+        let list = caps[1].to_owned();
+        for m in RANGE.captures_iter(&list) {
+            let Some(a) = m[1].parse::<i64>().ok() else { continue };
+            let b = m.get(2).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(a);
+            if a < 1 || b < a { continue; }
+            for p in a..=b.min(a + 200) {
+                pages.insert(p);
+                if pages.len() >= 200 { break; }
+            }
+            if pages.len() >= 200 { break; }
+        }
+    }
+    (!pages.is_empty()).then(|| pages.into_iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","))
+}
+
 fn citations_for(repo: &RepoContent, r: &RecordFile) -> Vec<Value> {
     let pins: HashMap<&str, &RecordFile> = repo.pins.iter().map(|p| (p.id(), p.as_ref())).collect();
     let (mut seen, mut out) = (HashSet::new(), vec![]);
@@ -635,6 +704,11 @@ fn citations_for(repo: &RepoContent, r: &RecordFile) -> Vec<Value> {
         citation.insert("path".into(), path.into());
         if let Some(lines) = lines {
             citation.insert("lines".into(), lines.into());
+        }
+        if path.to_ascii_lowercase().ends_with(".pdf")
+            && let Some(pages) = text("symbol").and_then(page_hints_for_pdf)
+        {
+            citation.insert("pages".into(), pages.into());
         }
         out.push(citation.into());
     }
@@ -663,17 +737,59 @@ fn text_of(r: &RecordFile, key: &str) -> String {
     r.get(key).filter(|v| !v.is_null()).map_or_else(String::new, |v| js::string_of(Some(v)))
 }
 
+struct NeighbourEntry {
+    id: String,
+    num: Option<u32>,
+    author: Option<i64>,
+    text: String,
+    tokens: HashSet<String>,
+}
+
+struct NeighbourIndex(Vec<NeighbourEntry>);
+
+impl NeighbourIndex {
+    fn of(repo: &RepoContent) -> NeighbourIndex {
+        NeighbourIndex(repo.findings.iter().map(|b| {
+            let f = b.finding.as_ref();
+            let text = format!("{}\n{}", js::slice(&text_of(f, "title"), 0, 240), js::slice(&text_of(f, "claim"), 0, 800));
+            let toks = tokens(&text);
+            NeighbourEntry { id: f.id().to_owned(), num: finding_number(f.id()), author: first_author(f), text, tokens: toks }
+        }).collect())
+    }
+}
+
+/// Cached `policy/severity.yaml` text per checkout root on `repo.memo`, avoiding disk reads on every `build_job`.
+#[derive(Default)]
+struct SeverityPolicyCache(Mutex<HashMap<String, String>>);
+
+fn severity_policy_text(ctx: &Ctx, repo: &RepoContent) -> String {
+    let cache = repo.memo.get(SeverityPolicyCache::default);
+    let mut guard = cache.0.lock();
+    if let Some(hit) = guard.get(ctx.repo_root.as_ref()) {
+        return hit.clone();
+    }
+    let text = match crate::checker::loader::read_content(std::path::Path::new(&*ctx.repo_root), "policy/severity.yaml") {
+        Ok(b) => js::slice(&js::from_utf8(&b), 0, 20_000).into_owned(),
+        Err(_) => "(policy/severity.yaml unavailable)".into(),
+    };
+    guard.insert(ctx.repo_root.to_string(), text.clone());
+    text
+}
+
 fn neighbours(ctx: &Ctx, repo: &RepoContent, own: &str, text: &str) -> Vec<Value> {
+    let Some(own_num) = finding_number(own) else { return vec![] };
     let mine = tokens(text);
+    let index = repo.memo.get(|| NeighbourIndex::of(repo));
     // Only earlier findings are offered as duplicate candidates (see `is_earlier_finding`).
-    let mut near: Vec<(f64, &RecordFile, String)> = repo.findings.iter().map(|b| b.finding.as_ref()).filter(|f| f.id() != own && is_earlier_finding(f.id(), own)).map(|f| {
-        let t = format!("{}\n{}", js::slice(&text_of(f, "title"), 0, 240), js::slice(&text_of(f, "claim"), 0, 800));
-        let other = tokens(&t);
-        let shared = mine.iter().filter(|w| other.contains(*w)).count();
-        (shared as f64 / mine.len().min(other.len()).max(1) as f64, f, t)
-    }).collect();
+    let mut near: Vec<(f64, &NeighbourEntry)> = index.0.iter()
+        .filter(|f| f.id != own && f.num.is_some_and(|n| n < own_num))
+        .map(|f| {
+            let shared = mine.iter().filter(|w| f.tokens.contains(*w)).count();
+            (shared as f64 / mine.len().min(f.tokens.len()).max(1) as f64, f)
+        })
+        .collect();
     near.sort_by(|a, b| b.0.total_cmp(&a.0));
-    near.into_iter().take(5).map(|(_, f, t)| json!({ "id": f.id(), "text": envelope(ctx, &t, f.id(), first_author(f), None) })).collect()
+    near.into_iter().take(5).map(|(_, f)| json!({ "id": f.id, "text": envelope(ctx, &f.text, &f.id, f.author, None) })).collect()
 }
 
 /// A record as the reviewer reads it: front matter as JSON, then the body.
@@ -701,10 +817,7 @@ pub fn build_job(ctx: &Ctx, j: &JobRow, budget_micros: f64, now: Ms) -> Res<Valu
     let record = record.ok_or_else(|| Error::Internal(format!("object {} not in content", j.object)))?;
     let author = first_author(record);
     let text = record_text(record, 120_000);
-    let severity_policy = match crate::checker::loader::read_content(std::path::Path::new(&*ctx.repo_root), "policy/severity.yaml") {
-        Ok(b) => js::slice(&js::from_utf8(&b), 0, 20_000).into_owned(),
-        Err(_) => "(policy/severity.yaml unavailable)".into(),
-    };
+    let severity_policy = severity_policy_text(ctx, repo);
     // Each envelope draws a boundary: reviews, attestations, mirror_feedback, record, neighbours.
     let reviews = match bundle { Some(b) => swarm_reviews_for_job(ctx, b)?, None => vec![] };
     let finding_hash = bundle.map(finding_content_hash);
@@ -787,9 +900,57 @@ fn message_of(e: Error) -> Res<String> {
     }
 }
 
-/// A sweep's snapshot can be stale after any invoke. Recheck capacity and spend under the same
-/// SQLite write lock as the claim.
+fn report_budget_refusal(ctx: &Ctx, refused: &'static str, now: Ms, at: String) -> Res<Claim> {
+    let key = format!("{}:{refused}", &at[..10]);
+    let last = ctx.app.state.get(LastBudgetAlert::default);
+    if *last.0.lock() != key {
+        let s = spend(ctx, now)?;
+        append_audit(ctx, AuditInput {
+            at, actor: "system:auto-review".into(), op: "auto-review.budget", object: refused.into(), new_state: Some("refused".into()), request_id: "auto-review".into(),
+            data: json!(s), ..Default::default()
+        })?;
+        *last.0.lock() = key;
+        log(ctx, "auto-review-budget-exhausted", &json!({ "refused": refused, "day_micros": js::num(s.day_micros), "month_micros": js::num(s.month_micros) }));
+    }
+    Ok(Claim::Refused(refused))
+}
+
+/// A sweep's snapshot can be stale after any invoke. Precheck capacity/budget and run `build_job`
+/// (which scans `repo.findings` and reads cached policy) outside `BEGIN IMMEDIATE`, then recheck
+/// capacity and spend under the short SQLite write lock of the claim.
 fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64) -> Res<Claim> {
+    if in_flight_count(ctx)? as f64 >= max_in_flight {
+        return Ok(Claim::Full);
+    }
+    if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
+        return Ok(Claim::Skip);
+    }
+    let now = ctx.now();
+    let at = iso(now);
+    if budget_check(ctx, per_item, now)?.is_some() {
+        return ctx.db.tx(|| {
+            if in_flight_count(ctx)? as f64 >= max_in_flight {
+                return Ok(Claim::Full);
+            }
+            if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
+                return Ok(Claim::Skip);
+            }
+            match budget_check(ctx, per_item, now)? {
+                Some(refused) => report_budget_refusal(ctx, refused, now, at.clone()),
+                None => Ok(Claim::Skip),
+            }
+        });
+    }
+    let payload = match build_job(ctx, j, per_item, now) {
+        Ok(p) => p,
+        Err(e) => {
+            fail_job(ctx, j, &message_of(e)?, "auto-review-failed", None)?;
+            return Ok(Claim::Skip);
+        }
+    };
+    // The finding record this dispatch sends (`build_job` reads the same `ctx.repo`); the result's
+    // designation is bound to it, not to whatever the finding says when the result arrives.
+    let hash = if j.kind == "finding" { ctx.repo.as_deref().and_then(|r| bundle_of(r, &j.object)).map(finding_content_hash) } else { None };
     ctx.db.tx(|| {
         if in_flight_count(ctx)? as f64 >= max_in_flight {
             return Ok(Claim::Full);
@@ -797,32 +958,9 @@ fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64) -> Res
         if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
             return Ok(Claim::Skip);
         }
-        let now = ctx.now();
-        let at = iso(now);
         if let Some(refused) = budget_check(ctx, per_item, now)? {
-            let key = format!("{}:{refused}", &at[..10]);
-            let last = ctx.app.state.get(LastBudgetAlert::default);
-            if *last.0.lock() != key {
-                let s = spend(ctx, now)?;
-                append_audit(ctx, AuditInput {
-                    at, actor: "system:auto-review".into(), op: "auto-review.budget", object: refused.into(), new_state: Some("refused".into()), request_id: "auto-review".into(),
-                    data: json!(s), ..Default::default()
-                })?;
-                *last.0.lock() = key;
-                log(ctx, "auto-review-budget-exhausted", &json!({ "refused": refused, "day_micros": js::num(s.day_micros), "month_micros": js::num(s.month_micros) }));
-            }
-            return Ok(Claim::Refused(refused));
+            return report_budget_refusal(ctx, refused, now, at.clone());
         }
-        let payload = match build_job(ctx, j, per_item, now) {
-            Ok(p) => p,
-            Err(e) => {
-                fail_job(ctx, j, &message_of(e)?, "auto-review-failed", None)?;
-                return Ok(Claim::Skip);
-            }
-        };
-        // The finding record this dispatch sends (`build_job` reads the same `ctx.repo` in this transaction); the result's
-        // designation is bound to it, not to whatever the finding says when the result arrives.
-        let hash = if j.kind == "finding" { ctx.repo.as_deref().and_then(|r| bundle_of(r, &j.object)).map(finding_content_hash) } else { None };
         let claimed = ctx.db.run(
             "UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ?, day = ?, month = ?, finding_hash = ?, updated_at = ? WHERE id = ? AND state = 'queued'",
             params![number(per_item), &at[..10], &at[..7], hash, at, j.id],
@@ -1333,4 +1471,17 @@ pub fn replay_auto_review(ctx: &Ctx, e: &AuditEntry) -> Res<bool> {
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_hints_for_pdf;
+
+    #[test]
+    fn page_hints_extract_page_ranges_from_pdf_symbols() {
+        assert_eq!(page_hints_for_pdf("Section 2.2 H_grind (pp. 7-8, 12), Appendix D.4 (p. 109)"), Some("7,8,12,109".into()));
+        assert_eq!(page_hints_for_pdf("Sections 6.3, 6.6 (pp. 77–78, 82, 85–86)"), Some("77,78,82,85,86".into()));
+        assert_eq!(page_hints_for_pdf("Definition 4.12 and Table 5"), None);
+        assert_eq!(page_hints_for_pdf("Theorem 4.2 and Remark 4.4 (p. 48)"), Some("48".into()));
+    }
 }
