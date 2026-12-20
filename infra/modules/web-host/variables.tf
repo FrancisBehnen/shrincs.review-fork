@@ -118,8 +118,26 @@ variable "job_quota_per_day" {
 }
 
 variable "internal_hmac_secret_arn" {
-  description = "Shared internal HMAC secret container (github-app-broker module)."
+  description = "Shared core-tier internal HMAC secret container (github-app-broker module)."
   type        = string
+}
+
+variable "internal_hmac_llm_secret_arn" {
+  description = "Optional LLM-tier internal HMAC secret container (github-app-broker module)."
+  type        = string
+  default     = null
+}
+
+variable "internal_hmac_mirror_secret_arn" {
+  description = "Optional Mirror-tier internal HMAC secret container (github-app-broker module)."
+  type        = string
+  default     = null
+}
+
+variable "enable_tiered_internal_hmac" {
+  description = "Include INTERNAL_HMAC_KEY_LLM and INTERNAL_HMAC_KEY_MIRROR in rendered api.env SECRET_ARNS (IAM GetSecretValue is granted immediately when ARNs are provided for zero-downtime cutover)."
+  type        = bool
+  default     = false
 }
 
 variable "content_repo" {
@@ -164,9 +182,15 @@ variable "price_class" {
 }
 
 variable "hsts_max_age_seconds" {
-  description = "Short HSTS max-age, no preload until stable (03 §2.3 G)."
+  description = "HSTS max-age in seconds (default 1 year, no preload until committed, SEC-22)."
   type        = number
-  default     = 86400
+  default     = 31536000
+}
+
+variable "hsts_include_subdomains" {
+  description = "Include subdomains in CloudFront Strict-Transport-Security headers (SEC-22)."
+  type        = bool
+  default     = true
 }
 
 # ---- retention ----
@@ -282,7 +306,13 @@ variable "min_site_sha" {
 }
 
 variable "enable_waf" {
-  description = "Attach an AWS WAFv2 WebACL (managed rules + /api and /auth rate limits) to the site CloudFront distribution."
+  description = "Attach an AWS WAFv2 WebACL (managed rules + /api, /auth, and catch-all rate limits) to the site CloudFront distribution."
+  type        = bool
+  default     = true
+}
+
+variable "enable_artifacts_waf" {
+  description = "Attach a per-IP rate-limiting AWS WAFv2 WebACL to the artifacts CloudFront distribution (T-30 / SEC-21)."
   type        = bool
   default     = true
 }

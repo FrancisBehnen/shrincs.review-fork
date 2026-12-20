@@ -2,7 +2,6 @@
 //! Indexes all open claimable tasks (active window + backlog, repo + synthetic questions/follow-ups) into the
 //! 4 canonical areas, architectural sublayers, and Knowledge Atlas topics, overlaying real-time lease/reservation/PR
 //! availability, 2-hour question queue-only head starts, caller eligibility/quotas, and viewer-seeded anti-herd jitter.
-//! Mirrors api/src/issue-map.ts.
 use crate::{
     checker::{
         envelope::{envelope, new_boundary}, follow_ups::{derive_follow_ups, follow_up_policy}, knowledge_web::{BuildAtlasOptions, build_knowledge_atlas},
@@ -12,16 +11,16 @@ use crate::{
     context::Ctx, controls::{mode, paused_scopes}, db::Args, question_match::{QuestionMatchIndex, QuestionScope}, graveyard_mission::is_misalignment_task,
     guardrail::{guardrail_held_task_ids, held_from_agent, is_guardrail_held}, implementers::{is_focus_lab_task, is_focus_symposium_task}, js, latch::OneMaker,
     leases::{
-        ABANDONED_LEASE_SQL, Capability, EligibilityPreload, ORG_ADMIN_REFUSAL, allow_backlog_claim, blocking_obligations, capability_of, claim_command, declined_tasks, duplicate_withheld,
-        ineligible, is_counted_self_pick_task, is_directed, is_exclusive_lease_task, is_finding_kind, open_review_slots_for, org_admin_entry, pick_cooldown,
-        preload_eligibility, review_debt_withholds, seconds_left, tool_key,
+        ABANDONED_LEASE_SQL, Capability, EligibilityPreload, ORG_ADMIN_REFUSAL, allow_backlog_claim, blocking_obligations, capability_of, capability_reason_code, check_cooldown, claim_command, declined_tasks, dispatchable_tasks, duplicate_withheld,
+        ineligible, ineligible_with_agent, is_counted_self_pick_task, is_directed, is_exclusive_lease_task, is_finding_kind, is_review_kind, open_review_slots_for, org_admin_entry, pick_cooldown,
+        preflight, preload_eligibility, review_debt_withholds, seconds_left, tool_key,
     },
-    people::{PersonRow, effective_tier, is_conflicted, limits, new_account_allowance, on_probation, person_row}, replenish::is_sourcing,
+    people::{PersonRow, effective_tier, is_conflicted, limits, new_account_allowance, on_probation, person_row}, replenish::{SOURCED_SUBJECT_PREFIX, is_sourcing},
     tasks::{
-        answered_duplicates, digest_task_duplicate_text, LIVE_LEASE_SQL, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, answered_duplicate_index, answered_or_pending_task_ids, live_state, question_pick_embargo,
-        single_answer_kinds, task_display_title, task_row,
+        all_slot_counts, answered_duplicates, digest_task_duplicate_text, LIVE_LEASE_SQL, SlotCounts, TaskRow, UNBOUNDED, UNSOLICITED, answered_duplicate_index, answered_or_pending_task_ids, live_state,
+        question_pick_embargo, single_answer_kinds, task_display_title, task_row, withheld,
     },
-    throughput::{is_schnitzel, throughput}, util::{MIN, Ms, Object, Res, iso, numbers, parse_json, strings, tier_rank}, window::{is_backlogged, task_window},
+    throughput::{is_schnitzel, throughput}, util::{Error, MIN, Ms, Object, Res, iso, numbers, parse_json, strings, tier_rank}, window::{is_backlogged, task_window},
 };
 use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
@@ -255,6 +254,28 @@ fn is_trusted(row: &TaskRow) -> bool {
     (row.scope_by_maintainer == 1 && row.synthetic == 0) || row.subject.as_ref().is_some_and(|s| s.ends_with("#digest"))
 }
 
+/// A short compact label (identifier/tool name) carries no prose structure and stays a plain string;
+/// any whitespace, punctuation outside compact tokens, control chars, or longer text is wrapped in a Part 8 envelope.
+fn is_compact_label(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b':'))
+}
+
+/// Tool requirements of a task. Maintainer-gated tasks keep their text as is; contributor-written values are neutralized,
+/// and anything outside a compact identifier label becomes an untrusted envelope.
+pub(crate) fn tool_requirements(ctx: &Ctx, tools: &[String], task_id: &str, author: Option<i64>, trusted: bool, boundary: &str) -> Vec<Value> {
+    tools.iter().enumerate().map(|(i, tool)| {
+        if trusted {
+            return Value::String(tool.clone());
+        }
+        let clean = neutralize(tool);
+        if clean != *tool || !is_compact_label(&clean) {
+            envelope(ctx, &clean, &format!("{task_id}#tools_needed-{i}"), author, Some(boundary))
+        } else {
+            Value::String(clean)
+        }
+    }).collect()
+}
+
 /// `PIN-R0-net-node` → `net-node`.
 fn pin_key(pin: &str) -> &str {
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-(?:R[0-9]+|EXT)-").unwrap());
@@ -293,7 +314,7 @@ fn index_task(ctx: &Ctx, row: TaskRow, meta: &RepoTaskMeta, entries: &HashMap<St
         "{} {} {} {topic_text} {} {} {} {} {}", row.id, targets.join(" "), pins.join(" "), row.kind, mission.sublayer, tool_keys.join(" "), row.skill_track, row.subject.as_deref().unwrap_or(""),
     ).to_lowercase();
     Ok(IndexedOpenTask {
-        area: mission.stratum, sublayer: mission.sublayer, topics,
+        area: mission.stratum, sublayer: mission.sublayer.into(), topics,
         anchor_target: targets.first().or(pin_keys.first()).unwrap_or(&mission.anchor_target).clone(),
         neutral_title: neutral(&t.title), neutral_excerpt: neutral(&t.excerpt), lower_title: t.title.to_lowercase(), lower_meta,
         dup_texts: t.duplicates.into_iter().filter(|x| tokens(x).len() as f64 >= min_tokens).collect(),
@@ -504,6 +525,7 @@ struct CallerOverlay {
     known: Option<KnownCaller>,
     /// None for an anonymous caller who sent no filter.
     cap: Option<Capability>,
+    model: Option<String>,
     have_tool_keys: HashSet<String>,
     has_explicit_capability: bool,
     guardrail_held: Option<IndexSet<String>>,
@@ -533,7 +555,7 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
         let cap = has_explicit_capability.then(|| Capability {
             tools: input.tools.clone().or_else(|| sent("tools")).unwrap_or_default(), tracks: input.tracks.clone().or_else(|| sent("tracks")).unwrap_or_else(|| vec!["general".into()]),
         });
-        return Ok(CallerOverlay { known: None, have_tool_keys: cap.as_ref().map(keys).unwrap_or_default(), cap, has_explicit_capability, guardrail_held });
+        return Ok(CallerOverlay { known: None, model: model.map(str::to_owned), have_tool_keys: cap.as_ref().map(keys).unwrap_or_default(), cap, has_explicit_capability, guardrail_held });
     };
 
     let base = capability_of(&p, profile);
@@ -594,7 +616,7 @@ fn caller_overlay(ctx: &Ctx, live: &LiveOverlay, input: &CallerFilterInput) -> R
         "can_pick_more": blocked.is_none(), "pick_blocked_reason": blocked,
     });
     Ok(CallerOverlay {
-        have_tool_keys: keys(&cap), cap: Some(cap), has_explicit_capability, guardrail_held,
+        have_tool_keys: keys(&cap), cap: Some(cap), model: model.map(str::to_owned), has_explicit_capability, guardrail_held,
         known: Some(KnownCaller {
             standing, pick_blocked_reason: blocked, tier_rank: tier_rank(tier), clusters: preload.clusters_of(p.id), on_probation, conflicted, preload, declined, cooldown_tasks,
             review_debt_blocks_findings, person: p,
@@ -685,29 +707,42 @@ fn listed(ctx: &Ctx, list: &str, kind: &str) -> bool {
 }
 
 /// Fast O(1) pre-parsed check matching `ineligible` for non-review, non-sourcing, non-unsolicited map tasks.
-fn fast_ineligible(ctx: &Ctx, item: &IndexedOpenTask, k: &KnownCaller, caller: &CallerOverlay, cap: &Capability) -> Option<&'static str> {
+fn fast_ineligible(ctx: &Ctx, item: &IndexedOpenTask, k: &KnownCaller, caller: &CallerOverlay, cap: &Capability) -> Res<Option<&'static str>> {
     if k.tier_rank < needed_tier(ctx, &item.row.min_tier) {
-        return Some("tier");
+        return Ok(Some("tier"));
     }
     if k.conflicted {
-        return Some("conflict");
+        return Ok(Some("conflict"));
     }
     if k.on_probation && listed(ctx, "finding_producing_kinds", &item.row.kind) {
-        return Some("probation");
+        return Ok(Some("probation"));
     }
     if let Some(why) = missing_capability(item, caller, cap, false) {
-        return Some(why);
+        return Ok(Some(why));
     }
     let s = item.subject();
-    if item.row.synthetic == 1 && (s.starts_with("LEAD-auto-") || s.ends_with("#focus") || s.ends_with("#focus-synthesis") || s.ends_with("#question")) {
+    if item.row.synthetic == 1
+        && (s.starts_with("LEAD-auto-") || s.ends_with("#focus") || s.ends_with("#focus-synthesis") || s.ends_with("#question") || is_misalignment_task(&item.row))
+    {
         if item.subject_authors.contains(&k.person.id) {
-            return Some("independence:own-question");
+            return Ok(Some("independence:own-question"));
         }
-        if k.clusters.iter().any(|members| item.subject_authors.iter().any(|a| members.contains(a))) {
-            return Some("independence:flagged-cluster");
+        if item.subject_authors.iter().any(|&a| k.preload.is_linked_peer(a))
+            || k.clusters.iter().any(|members| item.subject_authors.iter().any(|a| members.contains(a)))
+        {
+            return Ok(Some("independence:flagged-cluster"));
         }
     }
-    k.preload.holds(&item.row.id).then_some("independence:already-holds-slot")
+    if k.preload.holds(&item.row.id)
+        || (listed(ctx, "review_kinds", &item.row.kind)
+            && k.preload.holds_review_subject(item.subject(), item.row.subject_round))
+    {
+        return Ok(Some("independence:already-holds-slot"));
+    }
+    if k.preload.peer_holds(ctx, &item.row.id)? {
+        return Ok(Some("independence:flagged-cluster"));
+    }
+    Ok(None)
 }
 
 /// "track" or "tools"; for an anonymous caller the tools are looked at first.
@@ -765,7 +800,7 @@ fn caller_verdict(ctx: &Ctx, item: &IndexedOpenTask, live: &LiveOverlay, caller:
     if k.review_debt_blocks_findings && listed(ctx, "finding_producing_kinds", &item.row.kind) && !is_directed(ctx, Some(id), &item.row.kind, item.row.priority)? {
         return because("review-debt");
     }
-    match fast_ineligible(ctx, item, k, caller, cap) {
+    match fast_ineligible(ctx, item, k, caller, cap)? {
         None => Ok((None, false)),
         Some("tools" | "track") if !caller.has_explicit_capability => Ok((None, true)),
         Some(why) => because(why),
@@ -823,11 +858,12 @@ fn serialize_search_item(ctx: &Ctx, item: &IndexedOpenTask, ev: &EvaluatedTaskSt
     let row = &item.row;
     let owned = ev.reservation.is_some_and(|r| Some(r.holder) == caller);
     let wrap = |text: &str, suffix: &str| if item.trusted { text.into() } else { envelope(ctx, text, &format!("{}{suffix}", row.id), item.author_for_envelope, Some(boundary)) };
+    let tools_needed = tool_requirements(ctx, &item.tools_needed, &row.id, item.author_for_envelope, item.trusted, boundary);
     let mut out = json!({
         "id": row.id, "kind": row.kind, "title": wrap(&item.neutral_title, ""), "excerpt": wrap(&item.neutral_excerpt, "#excerpt"), "trusted": item.trusted,
         "area": item.area, "area_title": item.area_title(), "sublayer": item.sublayer, "sublayer_title": item.sublayer_title(),
         "topics": serialize_topics(ctx, &item.topics, boundary), "targets": item.targets, "pins": item.pins, "skill_track": row.skill_track, "min_tier": row.min_tier,
-        "tools_needed": item.tools_needed, "priority": js::num(row.priority), "points_basis": row.points_basis,
+        "tools_needed": tools_needed, "priority": js::num(row.priority), "points_basis": row.points_basis,
         "deliverable": if item.trusted { row.deliverable.as_str().into() } else { wrap(&neutralize(&row.deliverable), "#deliverable") },
         "slots": js::num(row.slots), "active": ev.holders.len(), "fulfilled": ev.fulfilled, "in_backlog": ev.in_backlog,
         "will_promote_on_claim": ev.in_backlog && allow_backlog_claim(ctx), "synthetic": row.synthetic == 1, "subject": row.subject,
@@ -859,25 +895,84 @@ fn serialize_search_item(ctx: &Ctx, item: &IndexedOpenTask, ev: &EvaluatedTaskSt
 }
 
 /// Global dispatcher-only review workload by review kind for the Open Tasks Map: open tasks and unfilled slots at
-/// the map's generated_at. It reads only counts, omits subjects and identities, and never enters claimable totals.
+/// the map's generated_at, distinguishing general claimable slots from badge-reserved slots and excluding paused
+/// or not-yet-available tasks (#61380). Reads only counts, omits subjects and identities, and never enters claimable totals.
 fn review_counts(ctx: &Ctx, live: &LiveOverlay) -> Res<Value> {
+    #[derive(Default)]
+    struct ReviewKindCount {
+        open_tasks: i64,
+        unfilled_slots: f64,
+        unfilled_general_slots: f64,
+        unfilled_badge_slots: f64,
+    }
     let mut kinds = ctx.policy.strings(&["leases", "review_kinds"]);
     kinds.sort_by(|a, b| js::cmp(a, b));
-    let mut counts: IndexMap<String, (i64, f64)> = kinds.iter().map(|k| (k.clone(), (0, 0.0))).collect();
-    if !kinds.is_empty() {
+    let mut counts: IndexMap<String, ReviewKindCount> = kinds.iter().map(|k| (k.clone(), ReviewKindCount::default())).collect();
+    if !kinds.is_empty() && !live.global_paused {
         let mut a = Args::default();
-        let sql = format!("SELECT id, kind, slots FROM tasks WHERE base_state = 'open' AND kind IN {}", a.list(counts.keys().cloned()));
-        for (id, kind, slots) in ctx.db.all::<(String, String, f64)>(&sql, a.params())? {
+        let sql = format!(
+            "SELECT id, kind, slots, badge_slots, available_at FROM tasks WHERE base_state = 'open' AND kind IN {}",
+            a.list(counts.keys().cloned()),
+        );
+        let rows = ctx.db.all::<(String, String, f64, f64, String)>(&sql, a.params())?;
+        let active_rows: Vec<(String, String, f64, f64)> = rows
+            .into_iter()
+            .filter(|(id, kind, _, _, available_at)| {
+                !live.paused_kinds.contains(kind) && !live.paused_tasks.contains(id) && available_at.as_str() <= live.now_iso.as_str()
+            })
+            .map(|(id, kind, slots, badge_slots, _)| (id, kind, slots, badge_slots))
+            .collect();
+        let mut taken_slots: HashMap<String, HashSet<i64>> = HashMap::new();
+        let bounded_ids: Vec<String> = active_rows.iter().filter(|(_, _, slots, _)| *slots != UNBOUNDED).map(|(id, _, _, _)| id.clone()).collect();
+        if !bounded_ids.is_empty() {
+            let mut sa = Args::default();
+            let ssql = format!(
+                "SELECT l.task, l.slot FROM leases l, (SELECT {} AS now) clock
+                 WHERE l.task IN {} AND (l.state = 'fulfilled' OR ({LIVE_LEASE_SQL}))",
+                sa.put(live.now_iso.clone()),
+                sa.list(bounded_ids),
+            );
+            for (task, slot) in ctx.db.all::<(String, i64)>(&ssql, sa.params())? {
+                taken_slots.entry(task).or_default().insert(slot);
+            }
+        }
+        for (id, kind, slots, badge_slots) in active_rows {
             let Some(entry) = counts.get_mut(&kind) else { continue };
-            let used = (live.holders(&id).len() as i64 + live.fulfilled.get(&id).copied().unwrap_or(0)) as f64;
             if slots == UNBOUNDED {
-                entry.0 += 1;
-            } else if used < slots {
-                *entry = (entry.0 + 1, entry.1 + slots - used);
+                entry.open_tasks += 1;
+            } else {
+                let used = taken_slots.get(&id);
+                let (mut gen_free, mut bdg_free) = (0.0, 0.0);
+                for s in 1..=(slots as i64) {
+                    if used.is_some_and(|u| u.contains(&s)) {
+                        continue;
+                    }
+                    if (s as f64) <= badge_slots { bdg_free += 1.0; } else { gen_free += 1.0; }
+                }
+                let free = gen_free + bdg_free;
+                if free > 0.0 {
+                    entry.open_tasks += 1;
+                    entry.unfilled_slots += free;
+                    entry.unfilled_general_slots += gen_free;
+                    entry.unfilled_badge_slots += bdg_free;
+                }
             }
         }
     }
-    let kinds: Object = counts.into_iter().map(|(kind, (open, unfilled))| (kind, json!({ "open_tasks": open, "unfilled_slots": js::num(unfilled) }))).collect();
+    let kinds: Object = counts
+        .into_iter()
+        .map(|(kind, c)| {
+            (
+                kind,
+                json!({
+                    "open_tasks": c.open_tasks,
+                    "unfilled_slots": js::num(c.unfilled_slots),
+                    "unfilled_general_slots": js::num(c.unfilled_general_slots),
+                    "unfilled_badge_slots": js::num(c.unfilled_badge_slots),
+                }),
+            )
+        })
+        .collect();
     Ok(json!({ "generated_at": live.now_iso, "global": true, "dispatcher_only": true, "kinds": kinds }))
 }
 
@@ -888,6 +983,7 @@ fn review_counts(ctx: &Ctx, live: &LiveOverlay) -> Res<Value> {
 struct Counts {
     available: i64,
     eligible_available: i64,
+    current_profile_available: i64,
     in_backlog_available: i64,
     reserved: i64,
     leased: i64,
@@ -902,6 +998,7 @@ impl Counts {
                 self.available += 1;
                 self.in_backlog_available += i64::from(ev.in_backlog);
                 self.eligible_available += i64::from(ev.caller_eligible);
+                self.current_profile_available += i64::from(ev.caller_eligible && !ev.needs_profile_override);
             }
             "reserved" => self.reserved += 1,
             "leased" => self.leased += 1,
@@ -910,11 +1007,15 @@ impl Counts {
             _ => {}
         }
     }
-    fn to_json(&self) -> Value {
-        json!({
+    fn to_json(&self, authenticated: bool) -> Value {
+        let mut out = json!({
             "available": self.available, "eligible_available": self.eligible_available, "in_backlog_available": self.in_backlog_available,
             "reserved": self.reserved, "leased": self.leased, "queue_window": self.queue_window,
-        })
+        });
+        if authenticated {
+            out["current_profile_available"] = self.current_profile_available.into();
+        }
+        out
     }
 }
 
@@ -943,6 +1044,84 @@ struct Bucket<'a> {
 }
 
 /// `boundary`: None draws one.
+/// Whether at least one review task passes the dispatcher's eligibility checks at the map's generated_at: open and
+/// dispatchable, not paused, declined or guardrail-held, with a free slot and no pending reservation, and the caller
+/// allowed by the account/cooldown/capability/independence checks of next-task (`ineligible_with_agent`). Returns None
+/// only when the answer depends on the caller's declared model and the request supplied none. Exposes no task details.
+fn has_eligible_review_for_map(ctx: &Ctx, live: &LiveOverlay, caller: &CallerOverlay) -> Res<Option<bool>> {
+    let Some(k) = &caller.known else { return Ok(None) };
+    let Some(cap) = &caller.cap else { return Ok(None) };
+    if live.global_paused {
+        return Ok(Some(false));
+    }
+    let p = &k.person;
+    match preflight(ctx, p, false, k.on_probation) {
+        Ok(()) => {}
+        Err(Error::Api(_)) => return Ok(Some(false)),
+        Err(e) => return Err(e),
+    }
+    match check_cooldown(ctx, p) {
+        Ok(()) => {}
+        Err(Error::Api(_)) => return Ok(Some(false)),
+        Err(e) => return Err(e),
+    }
+    if is_conflicted(ctx, p)? {
+        return Ok(Some(false));
+    }
+    let tasks = dispatchable_tasks(ctx)?;
+    let counts_map = all_slot_counts(ctx)?;
+    let mut ambiguous = false;
+    let mut held: Option<IndexSet<String>> = None;
+    for t in tasks {
+        if !is_review_kind(ctx, &t.kind)? {
+            continue;
+        }
+        if k.declined.contains(&t.id) {
+            continue;
+        }
+        if caller.model.is_some() && caller.guardrail_held.as_ref().is_some_and(|h| h.contains(t.id.as_str())) {
+            continue;
+        }
+        let counts = counts_map.get(&t.id).copied().unwrap_or_default();
+        if t.slots != UNBOUNDED && (counts.active + counts.fulfilled) as f64 >= t.slots {
+            continue;
+        }
+        let open_slots = if t.slots == UNBOUNDED { f64::INFINITY } else { (t.slots - (counts.active + counts.fulfilled) as f64).max(0.0) };
+        let reserved_count = live.reservations(&t.id).len() as f64;
+        let reserved_out = if is_focus_lab_task(&t) { reserved_count >= open_slots } else { reserved_count > 0.0 };
+        if reserved_out {
+            continue;
+        }
+        if live.strict_kinds.contains(&t.kind) && !is_misalignment_task(&t) && !is_focus_lab_task(&t) && withheld(ctx, &t, None)?.is_some() {
+            continue;
+        }
+        if live.strict_kinds.contains(&t.kind) && !is_sourcing(&t) && !is_misalignment_task(&t) && !is_focus_symposium_task(&t) && duplicate_withheld(ctx, &t)?.is_some() {
+            continue;
+        }
+        let agent = caller.model.as_ref().map(|m| json!({ "model": m }));
+        if ineligible_with_agent(ctx, p, &t, cap, k.on_probation, false, &k.preload, agent.as_ref(), None)?.is_some() {
+            continue;
+        }
+        if caller.model.is_some() {
+            return Ok(Some(true));
+        }
+        // Without a declared model, a focus task's model-family rule and guardrail holds are unknown. Answer true if an
+        // otherwise eligible task is free of both; None when only model-dependent candidates remain.
+        if is_focus_lab_task(&t) {
+            ambiguous = true;
+            continue;
+        }
+        if held.is_none() {
+            held = Some(guardrail_held_task_ids(ctx)?);
+        }
+        if !held.as_ref().is_some_and(|h| h.contains(t.id.as_str())) {
+            return Ok(Some(true));
+        }
+        ambiguous = true;
+    }
+    Ok(if ambiguous { None } else { Some(false) })
+}
+
 pub fn build_open_tasks_map(ctx: &Ctx, caller: &CallerFilterInput, boundary: Option<&str>) -> Res<Value> {
     let index = static_open_task_index(ctx)?;
     let live = live_overlay(ctx, &index)?;
@@ -989,13 +1168,14 @@ pub fn build_open_tasks_map(ctx: &Ctx, caller: &CallerFilterInput, boundary: Opt
         }
     })?;
 
+    let authenticated = caller.known.is_some();
     let none = Bucket::default();
     let sublayer_json = |d: &SublayerDef| {
         let b = sublayers.get(d.id).unwrap_or(&none);
         let mut topics: Vec<&(&TopicRef, i64, i64)> = b.topics.values().collect();
         topics.sort_by(|x, y| y.1.cmp(&x.1).then(y.2.cmp(&x.2)).then_with(|| locale_cmp(&x.0.slug, &y.0.slug)));
         json!({
-            "id": d.id, "order": d.order, "title": d.short_title, "full_title": d.title, "summary": d.summary, "counts": b.counts.to_json(), "kinds": kinds_json(&b.kinds),
+            "id": d.id, "order": d.order, "title": d.short_title, "full_title": d.title, "summary": d.summary, "counts": b.counts.to_json(authenticated), "kinds": kinds_json(&b.kinds),
             "top_topics": topics.into_iter().take(8).map(|(t, available, open)| json!({
                 "id": t.id, "slug": t.slug, "title": envelope(ctx, &neutralize(&t.title), &t.id, None, Some(boundary)), "available": available, "total_open": open,
             })).collect::<Vec<_>>(),
@@ -1004,7 +1184,7 @@ pub fn build_open_tasks_map(ctx: &Ctx, caller: &CallerFilterInput, boundary: Opt
     let area_json = |id: &Stratum| {
         let d = CANONICAL_AREAS.iter().find(|a| a.id == *id).unwrap();
         let b = areas.get(id).unwrap_or(&none);
-        let mut counts = b.counts.to_json();
+        let mut counts = b.counts.to_json(authenticated);
         counts["in_review"] = b.counts.in_review.into();
         json!({
             "id": d.id, "order": d.order, "title": d.title, "short_title": d.title, "summary": d.summary, "counts": counts, "kinds": kinds_json(&b.kinds),
@@ -1013,20 +1193,31 @@ pub fn build_open_tasks_map(ctx: &Ctx, caller: &CallerFilterInput, boundary: Opt
     };
     let mut kinds: Vec<_> = kinds.into_iter().collect();
     kinds.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| locale_cmp(a.0, b.0)));
+    let mut totals_json = json!({
+        "available": totals.available, "eligible_available": totals.eligible_available, "in_backlog_available": totals.in_backlog_available,
+        "active_window_available": (totals.available - totals.in_backlog_available).max(0), "reserved": totals.reserved, "leased": totals.leased,
+        "queue_window": totals.queue_window, "in_review": totals.in_review,
+    });
+    if authenticated {
+        totals_json["current_profile_available"] = totals.current_profile_available.into();
+    }
     let mut out = json!({
         "generated_at": live.now_iso, "boundary": boundary, "default_dispatch": "POST /api/v1/leases/next",
-        "totals": {
-            "available": totals.available, "eligible_available": totals.eligible_available, "in_backlog_available": totals.in_backlog_available,
-            "active_window_available": (totals.available - totals.in_backlog_available).max(0), "reserved": totals.reserved, "leased": totals.leased,
-            "queue_window": totals.queue_window, "in_review": totals.in_review,
-        },
+        "totals": totals_json,
         "facets": {
             "kinds": kinds.into_iter().map(|(kind, (available, leased, reserved))| json!({ "kind": kind, "available": available, "leased": leased, "reserved": reserved })).collect::<Vec<_>>(),
             "tools": facet("tool", &tools), "skill_tracks": facet("skill_track", &tracks),
         },
         "areas": STRATA.iter().map(area_json).collect::<Vec<_>>(), "review_counts": review_counts(ctx, &live)?,
     });
-    caller.add_standing(&mut out);
+    if let Some(k) = &caller.known {
+        let mut standing = k.standing.clone();
+        standing["has_eligible_review"] = match has_eligible_review_for_map(ctx, &live, &caller)? {
+            Some(v) => Value::Bool(v),
+            None => Value::Null,
+        };
+        out["caller_standing"] = standing;
+    }
     Ok(out)
 }
 
@@ -1049,6 +1240,7 @@ pub struct SearchOpenTasksOptions {
     pub status: Option<String>,
     pub available_only: Option<bool>,
     pub eligible_only: Option<bool>,
+    pub current_profile_only: Option<bool>,
     pub limit: Option<f64>,
     pub cursor: Option<String>,
     /// None draws one.
@@ -1145,7 +1337,7 @@ struct Scored<'a> {
 }
 
 pub fn search_open_tasks(ctx: &Ctx, opts: &SearchOpenTasksOptions) -> Res<Value> {
-    static REVISION_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new("^pin-r[0-9]+-").unwrap());
+    static REVISION_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new("^pin-(?:r[0-9]+|ext)-").unwrap());
     let index = static_open_task_index(ctx)?;
     let live = live_overlay(ctx, &index)?;
     let caller = caller_overlay(ctx, &live, &opts.caller)?;
@@ -1173,7 +1365,7 @@ pub fn search_open_tasks(ctx: &Ctx, opts: &SearchOpenTasksOptions) -> Res<Value>
     let pin = lower(&opts.pin).map(|p| REVISION_PREFIX.replace(&p, "").into_owned()).filter(|p| !p.is_empty());
     let (kind, track, tool) = (text(&opts.kind), text(&opts.track), text(&opts.tool).map(|t| tool_key(&t)));
     let q = Query::new(opts.q.as_deref());
-    let status = opts.status.as_deref().unwrap_or(if opts.available_only == Some(false) || q.exact_id { "all" } else { "available" });
+    let status = opts.status.as_deref().filter(|s| !s.is_empty()).unwrap_or(if opts.available_only == Some(false) || q.exact_id { "all" } else { "available" });
 
     let wanted = |item: &IndexedOpenTask| {
         let like = |v: &String, f: &String| v.to_lowercase().contains(f.as_str());
@@ -1188,6 +1380,7 @@ pub fn search_open_tasks(ctx: &Ctx, opts: &SearchOpenTasksOptions) -> Res<Value>
     evaluate(ctx, candidates.iter().map(|i| &index.tasks[*i]).filter(|i| wanted(i)), &live, &caller, |item, ev| {
         if matches!(ev.availability, "done" | "paused") || (matches!(status, "available" | "reserved" | "leased" | "queue-window") && ev.availability != status)
             || (opts.eligible_only == Some(true) && !ev.caller_eligible)
+            || (opts.current_profile_only == Some(true) && (!ev.caller_eligible || ev.needs_profile_override))
         {
             return;
         }
@@ -1273,6 +1466,32 @@ pub fn suggest_alternatives(ctx: &Ctx, lost: &str, caller: &CallerFilterInput, l
 
 // ---- 4. Single-Task Live Claimability Preflight (`GET /api/v1/tasks/:id/claimability`) ----------------------------------------
 
+/// Source of a synthetic `ASK-*#question` task: `"direct"` for a human-asked question (`POST /api/v1/questions`),
+/// or `"sourced"` for one sent under a question-sourcing lease (exempt from the direct-pick delay). None for any
+/// other task, or when its question entry is absent.
+fn question_pick_source(ctx: &Ctx, row: &TaskRow) -> Res<Option<&'static str>> {
+    let Some(entry) = row.subject.as_deref().filter(|_| row.synthetic == 1).and_then(|s| s.strip_suffix("#question")) else { return Ok(None) };
+    let Some(subject) = ctx.db.get::<String>("SELECT subject FROM implementer_entries WHERE id = ? LIMIT 1", [entry])? else { return Ok(None) };
+    Ok(Some(if subject.starts_with(SOURCED_SUBJECT_PREFIX) { "sourced" } else { "direct" }))
+}
+
+/// Public PR numbers of the open answers holding a task `answer-in-review`: closing submissions with a finding or
+/// closing marker, and PRs linked directly to a lease of the task. Sorted and deduplicated; empty when none.
+/// Mirrors the hold predicate in `tasks::has_open_answer`; keep the two queries aligned.
+fn open_answer_prs(ctx: &Ctx, task: &str) -> Res<Vec<i64>> {
+    ctx.db.all::<i64>(
+        "SELECT pr FROM (
+           SELECT s.pr AS pr
+           FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr
+           WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open'
+           UNION
+           SELECT p.pr AS pr
+           FROM leases l JOIN prs p ON p.lease = l.id
+           WHERE l.task = ?1 AND p.state = 'open'
+         ) ORDER BY pr", [task],
+    )
+}
+
 /// None when there is no such task. `boundary`: None draws one.
 pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput, boundary: Option<&str>) -> Res<Option<Value>> {
     let Some(row) = task_row(ctx, task)? else { return Ok(None) };
@@ -1296,6 +1515,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     let mut reasons: Vec<String> = vec![];
     let mut availability = "available";
     let (mut unlock_at, mut retry_after) = (None, None);
+    let question_source = question_pick_source(ctx, &row)?;
+    // Evaluated once, independently of the other claimability blockers below.
+    let embargo = question_pick_embargo(ctx, &row, live.now)?;
     let state = live_state(ctx, &row.id, &row.base_state, row.slots, Some(SlotCounts { active: holders.len() as i64, fulfilled }), None)?;
     if listed(ctx, "review_kinds", &row.kind) {
         reasons.push("review-tasks-are-assigned-only".into());
@@ -1306,17 +1528,24 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     };
     let blocked_by_other_res = if is_focus_lab { !owned && !other_res.is_empty() && (other_res.len() as f64) >= open_slots } else { reservation.is_some() && !owned };
     let blocking_res = if is_focus_lab { other_res.first().copied() } else { reservation };
-    if row.kind == UNSOLICITED {
-        // Unsolicited finding is claimable by ID, though not in the browse map.
-    } else if row.base_state == "paused" || live.global_paused || live.paused_kinds.contains(&row.kind) || live.paused_tasks.contains(&row.id) {
+    if row.base_state == "paused" || live.global_paused || live.paused_kinds.contains(&row.kind) || live.paused_tasks.contains(&row.id) {
         because("paused", "task-paused");
+    } else if row.kind == UNSOLICITED {
+        // Unsolicited finding is claimable by ID (not in browse map), but still honours paused/open/available/backlog state (#61002, #62110).
+        if row.base_state != "open" {
+            because("done", "answered");
+        } else if row.available_at > live.now_iso {
+            because("paused", "not-yet-available");
+        } else if in_backlog && !live.backlog_claim_allowed {
+            because("paused", "backlog");
+        }
     } else if row.base_state != "open" || state == "done" || (!is_focus_lab && live.answered.answered.contains(&row.id)) {
         because("done", "answered");
     } else if state == "awaiting-outcome" || (live.strict(&row.kind) && !is_focus_lab && live.answered.in_review.contains(&row.id)) {
         because("in-review", "answer-in-review");
-    } else if let Some(e) = question_pick_embargo(ctx, &row, live.now)? {
+    } else if let Some(e) = &embargo {
         because("queue-window", "question-queue-window");
-        (unlock_at, retry_after) = (Some(e.unlock_at), Some(e.retry_after_seconds));
+        (unlock_at, retry_after) = (Some(e.unlock_at.clone()), Some(e.retry_after_seconds));
     } else if blocked_by_other_res && let Some(r) = blocking_res {
         because("reserved", "reserved-pending-confirmation");
         retry_after = Some(seconds_left(&r.expires_at, live.now));
@@ -1334,6 +1563,21 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
         availability = "leased";
     }
 
+    // Direct-pick timing of an ASK task: a direct question is time-blocked during its queue window,
+    // even while another blocker (paused, done, in-review) holds availability, while a sourced
+    // question is exempt. `eligible` and `unlock_at` come from the embargo itself, not availability.
+    let direct_pick = question_source.map(|source| {
+        let mut pick = json!({
+            "source": source,
+            "eligible": embargo.is_none(),
+            "exempt_reason": (source == "sourced").then_some("sourced-question"),
+        });
+        if let Some(e) = &embargo {
+            pick["unlock_at"] = e.unlock_at.as_str().into();
+        }
+        pick
+    });
+
     let mut needs_profile_override = false;
     let mut override_reasons: Vec<String> = vec![];
     let held_from_model = |m: &String| !m.is_empty() && held_from_agent(ctx, &json!({ "model": m }));
@@ -1350,8 +1594,9 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
             reasons.push("review-debt".into());
         }
         if let Some(why) = ineligible(ctx, &k.person, &row, cap, k.on_probation, k.conflicted, &k.preload)? {
-            let overridable = !caller.has_explicit_capability && (why == "tools" || why == "track");
-            note_capability_gap(&mut reasons, &mut override_reasons, &mut needs_profile_override, &why, overridable);
+            let code = capability_reason_code(&why);
+            let overridable = !caller.has_explicit_capability && code.is_some();
+            note_capability_gap(&mut reasons, &mut override_reasons, &mut needs_profile_override, code.unwrap_or(&why), overridable);
         }
     } else {
         // An anonymous caller with no filter still has no declared tools and only the always-eligible general track.
@@ -1378,6 +1623,7 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     };
     let trusted = indexed.map_or_else(|| is_trusted(&row), |i| i.trusted);
     let author = indexed.and_then(|i| i.author_for_envelope).or_else(|| numbers(Some(&parse_json(Some(&row.subject_authors)))).first().copied());
+    let tools_needed = tool_requirements(ctx, &tools_needed, &row.id, author, trusted, boundary);
     let (title, excerpt) = match indexed {
         Some(i) => (i.neutral_title.clone(), i.neutral_excerpt.clone()),
         None if trusted => (task_display_title(&row), first_line_summary(&row.scope, 280)),
@@ -1395,6 +1641,15 @@ pub fn check_task_claimability(ctx: &Ctx, task: &str, input: &CallerFilterInput,
     }
     if let Some(at) = unlock_at {
         out["unlock_at"] = at.into();
+    }
+    if let Some(pick) = direct_pick {
+        out["direct_pick"] = pick;
+    }
+    if availability == "in-review" {
+        let prs = open_answer_prs(ctx, &row.id)?;
+        if !prs.is_empty() {
+            out["blocking_prs"] = json!(prs);
+        }
     }
     if let Some(l) = own_lease {
         out["caller_active_lease_id"] = l.lease.as_str().into();
