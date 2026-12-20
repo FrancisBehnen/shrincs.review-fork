@@ -1,7 +1,7 @@
-//! The public catalog half of api/src/tasks.ts: `taskPublic`, `readTaskCatalog`, `readTaskSummaries`, `allTasksPublic` and the
+//! The public catalog: `taskPublic`, `readTaskCatalog`, `readTaskSummaries`, `allTasksPublic` and the
 //! queries they share. The rest is in tasks.rs.
 use crate::{
-    context::Ctx, db::FromRow, snapshot_build::Rows, graveyard_mission::is_misalignment_task, guardrail::{GuardrailPolicy, guardrail_policy, held_by_releases, is_guardrail_held}, implementers::is_focus_lab_task, js,
+    context::Ctx, db::{Args, FromRow, number}, snapshot_build::Rows, graveyard_mission::is_misalignment_task, guardrail::{GuardrailPolicy, guardrail_policy, held_by_releases, is_guardrail_held}, implementers::is_focus_lab_task, js,
     tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, TaskRow, answered_in_catalog, live_state, single_answer_kinds, task_display_title, withheld},
     util::{Object, Res, parse_json_or}, window::task_window,
 };
@@ -50,17 +50,19 @@ struct CatalogRow {
 }
 
 const SUMMARY_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, title, skill_track, min_tier, priority, targets, synthetic, subject";
-const CATALOG_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, title, skill_track, min_tier, priority, targets, synthetic, subject, tools, points_basis, baseline, available_at, path";
+const CATALOG_COLUMNS: &str = "id, base_state, slots, flagged, backlog, kind, title, skill_track, min_tier, priority, targets, synthetic, subject, campaign, tools, points_basis, baseline, available_at, path";
 
 impl FromRow for CatalogRow {
-    fn from_row(r: &crate::db::Row) -> rusqlite::Result<CatalogRow> {
+    crate::no_columns!();
+    fn from_row(r: &crate::db::Row, (): &()) -> rusqlite::Result<CatalogRow> {
         let (slots, priority) = (r.get::<_, Loose>(2)?, r.get::<_, Loose>(9)?);
         let mut task = TaskRow {
             id: r.get(0)?, base_state: r.get(1)?, slots: slots.slots(), flagged: r.get(3)?, backlog: r.get(4)?, kind: r.get(5)?, title: r.get(6)?, skill_track: r.get(7)?,
             min_tier: r.get(8)?, targets: r.get(10)?, synthetic: r.get(11)?, subject: r.get(12)?, ..Default::default()
         };
         if r.as_ref().column_count() > 13 {
-            (task.tools, task.points_basis, task.baseline, task.available_at, task.path) = (r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?);
+            task.campaign = r.get(13)?;
+            (task.tools, task.points_basis, task.baseline, task.available_at, task.path) = (r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?);
         }
         // `Schema.Finite`
         if matches!(priority, Loose::Number(n) if !n.is_finite()) {
@@ -105,7 +107,7 @@ fn compare(ctx: &Ctx, all: &HashMap<String, Occupancy>) -> Res {
     let (answered, in_review, held) = (sets("answered"), sets("pending"), ctx.db.all::<String>("SELECT task FROM leases WHERE state = 'active'", [])?.into_iter().collect::<HashSet<_>>());
     for task in all.keys().map(String::as_str).chain(strict.iter().map(|s| s.1.as_str())) {
         let why = if answered.contains(task) { Some("answered") } else if in_review.contains(task) { Some("answer-in-review") } else if held.contains(task) { Some("in-progress") } else { None };
-        if all.get(task).and_then(|o| o.strict) != why && !(why.is_none() && !all.contains_key(task)) {
+        if all.get(task).and_then(|o| o.strict) != why {
             panic!("{task} is kept back as {:?}, not as {why:?}", all.get(task).and_then(|o| o.strict));
         }
     }
@@ -229,8 +231,14 @@ pub struct TaskCatalogQuery {
     pub kind: Option<String>,
     /// Live task state; an empty or omitted value does not filter.
     pub state: Option<String>,
-    /// Keep only open tasks without a withheld reason and outside `leases.review_kinds`.
+    /// Keep only available open tasks without a withheld reason and outside `leases.review_kinds`.
     pub claimable: bool,
+    /// Keep only tasks whose numeric priority is at least this value.
+    pub min_priority: Option<f64>,
+    /// Exact campaign slug; an empty or omitted value does not filter.
+    pub campaign: Option<String>,
+    /// Project only lightweight list fields.
+    pub compact: bool,
     /// Zero-based offset into the filtered catalog.
     pub offset: usize,
     /// Maximum rows to project and return; None returns every remaining row.
@@ -295,6 +303,24 @@ fn public(ctx: &Ctx, t: &CatalogRow, pre: &Preload) -> Res<Object> {
     put("available_at", t.available_at.as_str().into());
     put("path", json!(t.path));
     Ok(out)
+}
+
+/// Lightweight list projection for `GET /api/v1/tasks?fields=compact`.
+fn compact_public(t: &CatalogRow, pre: &Preload) -> Object {
+    let nobody = Occupancy::default();
+    let counts = pre.occupancy.as_ref().and_then(|all| all.0.get(&t.task.id)).unwrap_or(&nobody).counts;
+    let mut out = Object::with_capacity(9);
+    let mut put = |k: &str, v: Value| drop(out.insert(k.to_owned(), v));
+    put("id", t.task.id.as_str().into());
+    put("kind", t.task.kind.as_str().into());
+    put("priority", t.priority.to_json());
+    put("campaign", json!(t.task.campaign));
+    put("skill_track", t.task.skill_track.as_str().into());
+    put("slots", t.slots.to_json());
+    put("active", counts.active.into());
+    put("fulfilled", counts.fulfilled.into());
+    put("title", task_display_title(&t.task).into());
+    out
 }
 
 /// `taskPublic(ctx, t)` as the MCP tools call it: occupancy, strict rule and hold are read here.
@@ -368,21 +394,91 @@ pub fn all_tasks_public(ctx: &Ctx, backlog: bool) -> Res<Vec<Object>> {
     tasks.iter().map(|t| public(ctx, t, &pre)).collect()
 }
 
-/// Public task catalog page with filters and pagination applied before projection of the returned rows: how many tasks pass the
-/// filters, and those of the page.
+/// Public task catalog page with SQL pushdown for static/indexed filters (`kind`, `campaign`, `min_priority`,
+/// `base_state`, `backlog`, `available_at`) and pagination applied before projection of the returned rows:
+/// how many tasks pass the filters, and those of the page.
 pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize, Vec<Object>)> {
     let window = task_window(ctx).enabled;
-    let tasks = ctx.db.all::<CatalogRow>(&format!("SELECT {CATALOG_COLUMNS} FROM tasks ORDER BY id"), [])?;
+    let now_iso = ctx.now_iso();
+    let set = |v: &'_ Option<String>| v.clone().filter(|v| !v.is_empty());
+    let (kind, wanted, campaign) = (set(&query.kind), set(&query.state), set(&query.campaign));
+    if query.claimable && wanted.as_deref().is_some_and(|w| w != "open") {
+        return Ok((0, vec![]));
+    }
+    if query.min_priority.is_some_and(|m| m.is_nan() || m == f64::INFINITY) {
+        return Ok((0, vec![]));
+    }
+    let review_kinds = if query.claimable { ctx.policy.strings(&["leases", "review_kinds"]) } else { vec![] };
+    if query.claimable && kind.as_ref().is_some_and(|k| review_kinds.contains(k)) {
+        return Ok((0, vec![]));
+    }
+    let mut args = Args::default();
+    let mut clauses: Vec<String> = vec![];
+    if let Some(k) = &kind {
+        clauses.push(format!("kind = {}", args.put(k.clone())));
+    }
+    if let Some(c) = &campaign {
+        clauses.push(format!("campaign = {}", args.put(c.clone())));
+    }
+    if let Some(min) = query.min_priority.filter(|m| m.is_finite()) {
+        // In SQLite ordering INTEGER/REAL < TEXT, so `priority >= ?` filters numeric rows below `min` in SQL
+        // while still letting legacy TEXT priority rows reach the exact `js::to_number` check below.
+        clauses.push(format!("priority >= {}", args.put(number(min))));
+    }
+    if query.claimable {
+        clauses.push("base_state = 'open'".into());
+        if window {
+            clauses.push("backlog = 0".into());
+        }
+        clauses.push(format!("available_at <= {}", args.put(now_iso.clone())));
+        if !review_kinds.is_empty() {
+            clauses.push(format!("kind NOT IN {}", args.list(review_kinds)));
+        }
+    } else if let Some(w) = &wanted {
+        match w.as_str() {
+            "open" => {
+                clauses.push("base_state = 'open'".into());
+                if window {
+                    clauses.push("backlog = 0".into());
+                }
+            }
+            "backlog" => {
+                if window {
+                    clauses.push("((base_state = 'open' AND backlog = 1) OR base_state = 'backlog')".into());
+                } else {
+                    clauses.push("base_state = 'backlog'".into());
+                }
+            }
+            "full" | "awaiting-outcome" | "done" => {
+                let p = args.put(w.clone());
+                if window {
+                    clauses.push(format!("((base_state = 'open' AND backlog = 0) OR base_state = {p})"));
+                } else {
+                    clauses.push(format!("base_state IN ('open', {p})"));
+                }
+            }
+            _ => {
+                clauses.push(format!("base_state = {}", args.put(w.clone())));
+            }
+        }
+    }
+    let where_sql = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+    let tasks = ctx.db.all::<CatalogRow>(&format!("SELECT {CATALOG_COLUMNS} FROM tasks {where_sql} ORDER BY id"), args.params())?;
     if tasks.is_empty() {
         return Ok((0, vec![]));
     }
-    let pre = list_preload(ctx, window, &tasks)?;
+    let pre = if wanted.is_none() && !query.claimable && query.compact {
+        Preload { window, occupancy: Some(read_all_occupancy(ctx)?), ..Default::default() }
+    } else {
+        list_preload(ctx, window, &tasks)?
+    };
     let nobody = Occupancy::default();
-    let set = |v: &'_ Option<String>| v.clone().filter(|v| !v.is_empty());
-    let (kind, wanted) = (set(&query.kind), set(&query.state));
     let passes = |t: &CatalogRow| -> Res<bool> {
-        if kind.as_ref().is_some_and(|k| *k != t.task.kind) {
-            return Ok(false);
+        if let Some(min) = query.min_priority {
+            let priority = match &t.priority { Loose::Number(n) => *n, Loose::Text(s) => js::to_number(s) };
+            if !priority.is_finite() || priority < min {
+                return Ok(false);
+            }
         }
         if wanted.is_none() && !query.claimable {
             return Ok(true);
@@ -392,7 +488,7 @@ pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize
         if wanted.as_ref().is_some_and(|w| *w != state) {
             return Ok(false);
         }
-        Ok(!query.claimable || (state == "open" && !ctx.policy.lists(&["leases", "review_kinds"], &t.task.kind) && public_withheld(ctx, &t.task, &state, &pre)?.is_none()))
+        Ok(!query.claimable || (state == "open" && t.task.available_at.as_str() <= now_iso.as_str() && !ctx.policy.lists(&["leases", "review_kinds"], &t.task.kind) && public_withheld(ctx, &t.task, &state, &pre)?.is_none()))
     };
     let mut filtered = vec![];
     for t in &tasks {
@@ -400,7 +496,7 @@ pub fn read_task_catalog_page(ctx: &Ctx, query: &TaskCatalogQuery) -> Res<(usize
             filtered.push(t);
         }
     }
-    let page = filtered.iter().skip(query.offset).take(query.limit.unwrap_or(usize::MAX)).map(|t| public(ctx, t, &pre)).collect::<Res<_>>()?;
+    let page = filtered.iter().skip(query.offset).take(query.limit.unwrap_or(usize::MAX)).map(|t| if query.compact { Ok(compact_public(t, &pre)) } else { public(ctx, t, &pre) }).collect::<Res<_>>()?;
     Ok((filtered.len(), page))
 }
 
@@ -429,6 +525,52 @@ pub fn one_task_public(ctx: &Ctx, id: &str) -> Res<Option<Object>> {
     let Some(t) = ctx.db.get::<CatalogRow>(&format!("SELECT {CATALOG_COLUMNS} FROM tasks WHERE id = ?"), [id])? else { return Ok(None) };
     let pre = Preload { window: task_window(ctx).enabled, occupancy: Some(read_occupancy(ctx, &ctx.now_iso(), Some(id))?).map(|o| AllOccupancy(o, false).into()), ..Default::default() };
     public(ctx, &t, &pre).map(Some)
+}
+
+/// Priority buckets published by `GET /api/v1/tasks/summary`.
+pub fn task_priority_bucket(priority: &Loose) -> &'static str {
+    let n = match priority { Loose::Number(n) => *n, Loose::Text(s) => js::to_number(s) };
+    if !n.is_finite() {
+        "other"
+    } else if n == 0.0 {
+        "0"
+    } else if n > 0.0 && n < 50.0 {
+        "1-49"
+    } else if (50.0..90.0).contains(&n) {
+        "50-89"
+    } else if n >= 90.0 {
+        "90+"
+    } else {
+        "other"
+    }
+}
+
+/// `Object.fromEntries` of the sorted counts: keys in the order of their UTF-16 units, those that are whole numbers first.
+fn count_object(counts: HashMap<String, i64>) -> Value {
+    let mut counts: Vec<(String, i64)> = counts.into_iter().collect();
+    counts.sort_by(|a, b| js::cmp(&a.0, &b.0));
+    let mut out = Value::Object(counts.into_iter().map(|(k, v)| (k, Value::from(v))).collect());
+    js::normalise(&mut out);
+    out
+}
+
+/// Lightweight catalog counts grouped by kind, campaign and priority bucket.
+pub fn task_summary_counts(ctx: &Ctx) -> Res<Object> {
+    let rows = ctx.db.all::<(String, Option<String>, Loose)>("SELECT kind, campaign, priority FROM tasks ORDER BY id", [])?;
+    let (mut kinds, mut campaigns, mut buckets): (HashMap<String, i64>, HashMap<String, i64>, HashMap<String, i64>) = Default::default();
+    let total = rows.len() as i64;
+    for (kind, campaign, priority) in rows {
+        *kinds.entry(kind).or_insert(0) += 1;
+        let campaign = campaign.filter(|c| !c.is_empty()).unwrap_or_else(|| "uncampaigned".to_owned());
+        *campaigns.entry(campaign).or_insert(0) += 1;
+        *buckets.entry(task_priority_bucket(&priority).to_owned()).or_insert(0) += 1;
+    }
+    let mut out = Object::new();
+    out.insert("total".into(), total.into());
+    out.insert("by_kind".into(), count_object(kinds));
+    out.insert("by_campaign".into(), count_object(campaigns));
+    out.insert("by_priority_bucket".into(), count_object(buckets));
+    Ok(out)
 }
 
 /// What `read_task_summaries` gives, as JSON.
