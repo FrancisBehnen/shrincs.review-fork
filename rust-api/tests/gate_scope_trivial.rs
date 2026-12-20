@@ -10,6 +10,7 @@ use shrincs_api::{
         finding_scope::{FindingScopeOpts, check_finding_record_scope},
         model::{FindingBundle, RecordFile},
         points::{OutcomePointsOptions, PaidSoFar, PointsHistory, points_for_outcomes},
+        policy::Policy,
         pr::parse_branch,
         schema::validate_record,
     },
@@ -282,6 +283,14 @@ fn finding_scope_rules_and_validate_draft_parity() {
     let issues = check_finding_record_scope("findings/FND-099901/finding.md", &contrib_p2mr, FindingScopeOpts { policy: Some(&policy), ..Default::default() }).unwrap();
     assert!(issues.is_empty(), "contrib/p2mr/ should pass: {issues:?}");
 
+    // `.` matches no line end of JavaScript, so this names no net-node record.
+    let mut odd = contrib_p2mr.clone();
+    odd["targets"] = json!(["COD-net-node-\u{2028}"]);
+    odd["links"] = json!([]);
+    odd["pins"] = json!([{ "pin": "PIN-R4-bip", "path": "impl/a.py" }]);
+    let issues = check_finding_record_scope("findings/FND-099901/finding.md", &odd, FindingScopeOpts { policy: Some(&policy), ..Default::default() }).unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+
     let rpc_unpinned = json!({
         "id": "FND-099902",
         "title": "SHRINCS mempool RPC check",
@@ -413,4 +422,312 @@ fn finding_scope_rules_and_validate_draft_parity() {
     );
     assert_eq!(prose_bypass["ok"], false);
     assert!(has_rule(&prose_bypass, "finding.out-of-scope-generic-node"), "{prose_bypass}");
+}
+
+#[test]
+fn finding_scope_mixed_net_node_and_wallet_targets() {
+    let scope_rules = |data: &Value| -> Vec<String> {
+        check_finding_record_scope("findings/FND-090001/finding.md", data, FindingScopeOpts::default())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.rule)
+            .collect()
+    };
+    let finding = |targets: Value, pins: Value, links: Value| {
+        json!({
+            "id": "FND-090001",
+            "task": "TASK-000001",
+            "finding_type": "impl-bug",
+            "claimed_severity": "low",
+            "title": "CWallet coin selection rounds the fee down",
+            "summary": "Legacy wallet fee rounding in upstream code.",
+            "claim": "The wallet rounds the fee down by one unit.",
+            "targets": targets,
+            "pins": pins,
+            "links": links,
+        })
+    };
+
+    let node_only = finding(
+        json!(["IMP-net-node"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }]),
+        json!([]),
+    );
+    assert_eq!(scope_rules(&node_only), vec!["finding.out-of-scope-generic-node"]);
+
+    let mixed = finding(
+        json!(["IMP-net-node", "IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }]),
+        json!([]),
+    );
+    assert_eq!(scope_rules(&mixed), vec!["finding.out-of-scope-generic-node"]);
+
+    let mixed_cod = finding(
+        json!(["COD-net-node-legacy", "IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }]),
+        json!([]),
+    );
+    assert_eq!(scope_rules(&mixed_cod), vec!["finding.out-of-scope-generic-node"]);
+
+    let wallet_only = finding(
+        json!(["IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-wallet", "path": "crates/wallet/src/psbt/mod.rs" }]),
+        json!([{ "type": "cites", "target": "IMP-net-node" }]),
+    );
+    assert!(scope_rules(&wallet_only).is_empty(), "{:?}", scope_rules(&wallet_only));
+
+    let mixed_upgrade = finding(
+        json!(["IMP-net-node", "IMP-net-wallet"]),
+        json!([{ "pin": "PIN-R4-net-node", "path": "doc/p2mr-pqc.md" }]),
+        json!([]),
+    );
+    assert!(scope_rules(&mixed_upgrade).is_empty(), "{:?}", scope_rules(&mixed_upgrade));
+}
+
+#[test]
+fn finding_scope_core_library_policy_and_graveyard_qt() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let branch = parse_branch("t/TASK-000001/7/FND-090001").unwrap();
+    let rules = |path: &str, data: &Value, p: &Policy| -> Vec<String> {
+        check_finding_record_scope(path, data, FindingScopeOpts { branch: Some(&branch), policy: Some(p), ..Default::default() })
+            .unwrap()
+            .into_iter()
+            .map(|i| i.rule)
+            .collect()
+    };
+    let finding = |extra: Value| -> Value {
+        let mut base = json!({
+            "id": "FND-090001",
+            "task": "TASK-000001",
+            "finding_type": "impl-bug",
+            "claimed_severity": "low",
+            "title": "Sorted multisig key order differs for uncompressed keys",
+            "summary": "Key comparison uses the compressed form.",
+            "claim": "The sorted order differs from the serialized-byte order.",
+            "links": [],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        base
+    };
+
+    // #50963: core-library targets come from policy/strata.yaml core_library_pin_keys.
+    let miniscript = finding(json!({
+        "targets": ["IMP-net-miniscript"],
+        "pins": [{ "pin": "PIN-R4-net-miniscript", "path": "src/miniscript/astelem.rs", "symbol": "Terminal::Multi::encode" }],
+        "links": [{ "type": "cites", "target": "IMP-net-node" }],
+    }));
+    assert!(rules("findings/FND-090001/finding.md", &miniscript, &policy).is_empty());
+
+    let configured = Policy(json!({ "strata": { "core_library_pin_keys": ["net-wallet"] } }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &miniscript, &configured),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    let mixed = finding(json!({
+        "targets": ["IMP-net-node", "IMP-net-miniscript"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }],
+    }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &mixed, &policy),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    // Intentional path distinction: interpreter.cpp is a shared modified path that still needs prose nexus.
+    let interpreter = finding(json!({
+        "targets": ["IMP-net-node"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/script/interpreter.cpp", "symbol": "EvalScript" }],
+    }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &interpreter, &policy),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    // #51237: pin-less IMP-net-node findings are rejected on task leases even with P2MR prose.
+    let pinless = json!({
+        "id": "FND-090001",
+        "type": "finding",
+        "baseline": "R4",
+        "task": "TASK-000001",
+        "lease": "LSE-000007",
+        "finding_type": "impl-bug",
+        "claimed_severity": "low",
+        "title": "P2MR control block length is not bounded",
+        "summary": "P2MR spends accept long control blocks.",
+        "claim": "The P2MR control block check differs.",
+        "targets": ["IMP-net-node"],
+        "pins": [],
+        "links": [],
+    });
+    assert_eq!(rules("findings/FND-090001/finding.md", &pinless, &policy), vec!["finding.pin-required"]);
+
+    // #51237: the Qt rule reaches graveyard records; finding-only rules stay findings-only.
+    let graveyard_branch = parse_branch("t/TASK-000001/7").unwrap();
+    let graveyard_rules = |data: &Value| -> Vec<String> {
+        check_finding_record_scope(
+            "graveyard/GRV-090001.md",
+            data,
+            FindingScopeOpts { branch: Some(&graveyard_branch), policy: Some(&policy), ..Default::default() },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|i| i.rule)
+        .collect()
+    };
+    let graveyard = |extra: Value| -> Value {
+        let mut base = json!({
+            "id": "GRV-090001",
+            "type": "graveyard",
+            "kind": "null-result",
+            "task": "TASK-000001",
+            "lease": "LSE-000007",
+            "subject": "IMP-net-node",
+            "reason_code": "claim-survived",
+            "title": "WalletModel fee display holds",
+            "summary": "bitcoin-qt QDialog path in src/qt/walletmodel.cpp",
+            "what_was_tried": "Read the pin.",
+            "where_it_broke": "Held.",
+            "links": [{ "type": "about", "target": "IMP-net-node" }],
+            "pins": [{ "pin": "PIN-R4-net-node", "path": "src/qt/walletmodel.cpp" }],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        base
+    };
+    assert_eq!(graveyard_rules(&graveyard(json!({}))), vec!["finding.out-of-scope-qt"]);
+    assert_eq!(
+        graveyard_rules(&graveyard(json!({
+            "title": "P2MR control block check holds",
+            "summary": "P2MR spend validation rejects long control blocks.",
+            "pins": [],
+        }))),
+        Vec::<String>::new(),
+    );
+    assert_eq!(
+        graveyard_rules(&graveyard(json!({
+            "title": "P2MR control block check holds",
+            "summary": "P2MR spend validation rejects long control blocks.",
+            "pins": [{ "pin": "PIN-R4-net-node", "path": "src/script/p2mr.cpp" }],
+        }))),
+        Vec::<String>::new(),
+    );
+}
+
+#[test]
+fn needs_info_designation_falls_back_after_the_policy_window_with_unanimous_reviews() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let id = "FND-900077";
+    let finding = finding_record(id, "low", 10);
+    let reviews = vec![
+        review_record("REV-900701", id, 21, "valid", "2026-12-13"),
+        review_record("REV-900702", id, 22, "valid", "2026-12-13"),
+    ];
+    let bundle = FindingBundle { dir: format!("findings/{id}"), finding, reviews, decisions: vec![], withdrawal: None, evidence: vec![] };
+    let base = test_dctx(policy.clone(), None);
+    let with_des = |hours_ago: i64| DeriveContext {
+        require_final_auto_review: true,
+        designation: Some(Rc::new(move |_: &str| Ok(Some(Designation {
+            object: id.into(), verdict: "needs-info".into(), effect: "decides".into(), confirmed: false,
+            at: js::iso(common::NOW - hours_ago * 3_600_000), ..Default::default()
+        })))),
+        ..base.clone()
+    };
+    // Fresh needs-info still stalls.
+    assert_eq!(derive_finding(&bundle, &with_des(1)).unwrap().state, "in-review");
+    // After the 24-hour window, unanimous counted reviews apply the normal quorum rule.
+    let out = derive_finding(&bundle, &with_des(25)).unwrap();
+    assert_eq!(out.state, "accepted");
+    assert_eq!(out.designation.as_ref().unwrap()["verdict"], "needs-info");
+    assert_eq!(out.designation.as_ref().unwrap()["applied"], false);
+    assert!(out.explanation.contains("after 24 hours with unanimous counted reviews"), "{}", out.explanation);
+}
+
+#[test]
+fn node_only_pins_with_core_library_target_and_imn_link_source_type() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let branch = parse_branch("t/TASK-000001/7/FND-090001").unwrap();
+    let generic = |targets: Value, pins: Value| {
+        check_finding_record_scope(
+            "findings/FND-090001/finding.md",
+            &json!({
+                "id": "FND-090001",
+                "task": "TASK-000001",
+                "finding_type": "impl-bug",
+                "claimed_severity": "low",
+                "title": "CWallet coin selection rounds the fee down",
+                "summary": "Legacy wallet fee rounding in upstream code.",
+                "claim": "The wallet rounds the fee down by one unit.",
+                "targets": targets,
+                "pins": pins,
+                "links": [],
+            }),
+            FindingScopeOpts { branch: Some(&branch), policy: Some(&policy), ..Default::default() },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|i| i.rule)
+        .collect::<Vec<_>>()
+    };
+    let node_pin = json!({ "pin": "PIN-R4-net-node", "path": "src/wallet/spend.cpp" });
+    let wallet_pin = json!({ "pin": "PIN-R4-net-wallet", "path": "crates/wallet/src/psbt/mod.rs" });
+    assert!(generic(json!(["IMP-net-wallet"]), json!([node_pin])).contains(&"finding.out-of-scope-generic-node".to_string()));
+    assert!(generic(json!(["COD-net-wallet-state"]), json!([node_pin])).contains(&"finding.out-of-scope-generic-node".to_string()));
+    assert!(generic(json!(["IMP-net-miniscript"]), json!([node_pin])).contains(&"finding.out-of-scope-generic-node".to_string()));
+    assert!(generic(json!(["IMP-net-wallet"]), json!([wallet_pin, node_pin])).is_empty());
+
+    // #57933: amendment mode must not double-suppress Rule B2 when Rule B1 is suppressed.
+    let rpc_only = json!({
+        "id": "FND-090001",
+        "title": "getpeerinfo omits a field for P2MR peers",
+        "summary": "The peer listing drops a field. P2MR relay is unaffected.",
+        "claim": "In shrincsnet/bitcoin-dev, getpeerinfo omits the field.",
+        "targets": ["IMP-net-node"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/rpc/net.cpp" }],
+    });
+    let rpc_amend = check_finding_record_scope(
+        "findings/FND-090001/finding.md",
+        &rpc_only,
+        FindingScopeOpts { policy: Some(&policy), amendment: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(rpc_amend.iter().any(|i| i.rule == "finding.out-of-scope-generic-node"), "{rpc_amend:?}");
+
+    // #62816: MCP validate_draft rejects disallowed source types linking about -> IMN-NNNNNN.
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let bad_imn_concept = concat!(
+        "---\n",
+        "id: CON-imn-bad\n",
+        "type: concept\n",
+        "title: Disallowed IMN about source\n",
+        "summary: A concept must not declare about -> IMN-000001.\n",
+        "authors: [9001]\n",
+        "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.10\", guardrail_encountered: false }\n",
+        "created: \"2026-12-16\"\n",
+        "updated: \"2026-12-16\"\n",
+        "baseline: R0\n",
+        "license: MIT\n",
+        "links:\n",
+        "  - type: about\n",
+        "    target: IMN-000001\n",
+        "---\n",
+        "Details.\n",
+    );
+    let out = call_tool(
+        &ctx,
+        "validate_draft",
+        Some(&json!({ "path": "graph/concepts/CON-imn-bad.md", "content": bad_imn_concept })),
+        &ToolCaller::default(),
+    )
+    .unwrap();
+    let parsed = js::parse(&out).unwrap();
+    assert!(
+        parsed["issues"].as_array().unwrap().iter().any(|i| i["rule"] == "link.type-mismatch"),
+        "concept about -> IMN-000001 must fail link.type-mismatch: {out}",
+    );
 }
