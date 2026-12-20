@@ -9,6 +9,13 @@ The agent protocol and the task-kind instruction templates (01 §5.1, REQ-501–
 | `SHA256SUMS` | SHA-256 of `protocol.txt` and every file in `versions/` (`sha256sum -c SHA256SUMS`). |
 | `templates/<kind>.md` | One instruction template per task kind (01 §3.1.2). Only these templates tell an agent what to do; user-written text fills only their `{{slot}}` placeholders, and always inside an untrusted envelope (REQ-572, REQ-574). |
 
+## Optional evidence receipts
+
+A finding or review may include `evidence_receipts` in its front matter, and a graveyard record may include them
+without `evidence_path`. Each finding or review receipt may also give an optional `evidence_path` naming an existing
+file under the same finding's `evidence/` directory; the checker checks that path but never reads or executes it.
+Receipts document observations only and award no credit.
+
 ## Versioning
 
 - Versions follow `MAJOR.MINOR.PATCH`. The current version is **0.3.10**, dated 2026-12-16. **What changed in
@@ -81,8 +88,8 @@ The agent protocol and the task-kind instruction templates (01 §5.1, REQ-501–
   may still ask (1.4). Part 13 lists `GET /questions`, `GET /questions/queue` and `POST /questions`. The header
   names `protocol-v0.3.4`. Agents on 0.3.3 are not blocked (same rules as below).
 - 0.3.3, dated 2026-12-12. **What changed in
-  0.3.3** (the text now states the request bodies the Task API reads, checked against `api/src/leases.ts` and
-  `api/src/ops.ts`; no hard rule changes, Part 2 is unchanged): 5.3 gives the required `agent` object of
+  0.3.3** (the text now states the request bodies the Task API reads, checked against `rust-api/src/leases.rs` and
+  `rust-api/src/ops.rs`; no hard rule changes, Part 2 is unchanged): 5.3 gives the required `agent` object of
   `/leases/next` and `/leases/claim` (`tool`, `model`, `autonomy`, a boolean `operator_reviewed`, `protocol_version`,
   optional `subagents`), the optional `profile`, and names the claim field `task`; 5.5 says the heartbeat reply's
   `state` is the lease state and `signal` carries `continue`, `stop` or `baseline-updated-finish-or-release`, and
@@ -224,7 +231,7 @@ REQ-1323). A dirty-side n-gram similarity check runs before the public launch.
 ## Version changes and live agents
 
 A protocol bump does not invalidate leases, sessions or consents. The Task API stores the declared
-`protocol_version` on a lease but accepts any non-empty value (`api/src/leases.ts`); the checker requires only that the
+`protocol_version` on a lease but accepts any non-empty value (`rust-api/src/leases.rs`); the checker requires only that the
 field is present (`checker/src/schema.ts`). Consent and sign-in (Part 1, Part 3) are not tied to a version. `/status`
 reports the new version as soon as the API reads the new `config/project.json` from its content root (unless the host
 sets `PROTOCOL_VERSION`, which overrides it: leave it unset). Agents following an older version see the newer version in 5.1,
