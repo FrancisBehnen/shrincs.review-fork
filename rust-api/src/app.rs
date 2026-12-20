@@ -1,4 +1,4 @@
-//! Routing, the rate limits and cache of public reads, and what every request passes through. Mirrors api/src/app.ts.
+//! Routing, the rate limits and cache of public reads, and what every request passes through.
 //!
 //! Each `http_*.rs` file holds a table of its routes (`ROUTES`); `TABLES` below lists them. `App::route` finds the route,
 //! `App::run` answers the request on a connection the caller chose by the route's lane.
@@ -8,6 +8,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, rc::Rc, sync::{Arc, LazyLock}};
 
 /// Which connection a route needs.
@@ -202,7 +203,10 @@ pub enum Stopped {
 
 /// Routes that answer 401 without a session, before anything else.
 fn needs_session(route: &Route) -> bool {
-    matches!(route.kind, Kind::Mutation(..)) || route.path.starts_with(GRAVEYARD) || route.path == "/api/v1/admin/controls"
+    matches!(route.kind, Kind::Mutation(..))
+        || (route.method == "DELETE" && matches!(route.path, "/api/v1/auth/sessions/:id" | "/auth/sessions/:id"))
+        || route.path.starts_with(GRAVEYARD)
+        || route.path == "/api/v1/admin/controls"
 }
 fn is_mcp(route: &Route) -> bool {
     route.path == MCP_PATH && route.method == "POST"
@@ -222,7 +226,9 @@ pub fn front_headers(app: &App, call: &Call) -> Res {
 /// A cached read of somebody unknown, without a connection: its limit, and the answer when the cache has it.
 pub fn from_cache(app: &App, call: &mut Call) -> Res<Option<Reply>> {
     let c = &mut call.c;
-    if !matches!(call.route.kind, Kind::Cached(_)) || c.raw.has("authorization") || (c.path == "/api/v1/leases" && c.query("include_grace") == Some("1")) {
+    if !matches!(call.route.kind, Kind::Cached(_)) || c.raw.has("authorization")
+        || (c.path == "/api/v1/leases" && (c.query("include_grace") == Some("1") || c.query("mine") == Some("1")))
+    {
         return Ok(None);
     }
     take_public(app, &app.content.read().policy, &app.secrets.read(), app.host.now(), c)?;
@@ -444,7 +450,7 @@ const VALID_TASK_STATES: [&str; 9] = ["proposed", "open", "backlog", "full", "aw
 /// Route path plus only the parameters this route reads, in a fixed order, so ignored query strings share one entry.
 pub fn cache_key(c: &TaskRequest) -> String {
     let allowed: &[&str] = match c.path.as_str() {
-        "/api/v1/tasks" => &["claimable", "kind", "state", "limit", "cursor"],
+        "/api/v1/tasks" => &["claimable", "kind", "state", "limit", "cursor", "min_priority", "campaign", "fields"],
         "/api/v1/audit" => &["after", "limit", "object", "op"],
         "/api/v1/misalignments" => &["state"],
         "/api/v1/follow-ups" => &["limit", "offset", "target"],
@@ -478,6 +484,8 @@ struct CachedReply {
     body: Arc<[u8]>,
     /// The same compressed, when it is large.
     gzip: Option<Arc<[u8]>>,
+    /// Weak validator for task catalog pages over semantic JSON, and for the snapshot over exact bytes.
+    etag: Option<String>,
 }
 
 /// Bounded LRU cache with entry count, byte budget, and expired-entry sweeping.
@@ -570,14 +578,64 @@ pub fn share_large_body(r: Reply) -> Reply {
     if n < SHARED_BODY_MIN_BYTES { r } else { r.header("content-length", n.to_string()) }
 }
 
+fn etag_for(bytes: &[u8]) -> String {
+    format!("W/\"{}\"", crate::util::hex(&Sha256::digest(bytes)))
+}
+
+/// Task catalog pages use a semantic validator; the snapshot uses exact bytes without parsing JSON.
+fn page_etag_path(path: &str) -> bool {
+    matches!(path, "/api/v1/tasks" | "/api/v1/tasks/summary")
+}
+
+/// A weak validator over the semantic JSON: `generated_at` changes on every refresh and is left out.
+fn semantic_etag(bytes: &[u8]) -> String {
+    if let Some(serde_json::Value::Object(mut object)) = js::parse(&js::from_utf8(bytes)) {
+        if object.shift_remove("generated_at").is_some() {
+            use crate::js::Utf8 as _;
+            let semantic = js::stringify(&serde_json::Value::Object(object));
+            return etag_for(semantic.as_str().utf8().as_ref());
+        }
+    }
+    etag_for(bytes)
+}
+
+fn weak_etag(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed)
+}
+
+pub(crate) fn if_none_match(header: Option<&str>, etag: &str) -> bool {
+    let Some(header) = header else { return false };
+    let target = weak_etag(etag);
+    header.split(',').any(|part| {
+        let token = part.trim();
+        token == "*" || weak_etag(token) == target
+    })
+}
+fn if_none_match_request(c: &TaskRequest, etag: &str) -> bool {
+    if_none_match(c.header("if-none-match").as_deref(), etag)
+}
+
 /// `serveCachedResponse`
 fn shared_reply(c: &TaskRequest, r: CachedReply, age: i64) -> Reply {
     let vary = r.gzip.is_some();
-    let gzip = r.gzip.filter(|_| snapshot_service::accepts_gzip(&c.header("accept-encoding").unwrap_or_default()));
-    let mut headers = vec![("content-type".into(), "application/json".into()), ("cache-control".into(), format!("public, max-age={age}"))];
+    let mut headers = vec![
+        ("content-type".into(), "application/json".into()),
+        ("cache-control".into(), format!("public, max-age={age}")),
+    ];
+    if let Some(etag) = &r.etag {
+        headers.push(("etag".into(), etag.clone()));
+        if if_none_match_request(c, etag) {
+            if vary {
+                headers.push(("vary".into(), "Accept-Encoding".into()));
+            }
+            return Reply { status: 304, headers, body: Arc::from([]), encoded: false };
+        }
+    }
     if vary {
         headers.push(("vary".into(), "Accept-Encoding".into()));
     }
+    let gzip = r.gzip.filter(|_| snapshot_service::accepts_gzip(&c.header("accept-encoding").unwrap_or_default()));
     if gzip.is_some() {
         headers.push(("content-encoding".into(), "gzip".into()));
     }
@@ -594,12 +652,12 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         return handler(ctx, c);
     }
     public_read(ctx, c)?;
-    // A single-lease read always reflects the latest write; the list and every other public read stay cached (REQ-604).
-    if http::is_lease_detail_path(&c.path) {
+    // A single-lease read and the holder's `mine=1` listing always reflect the latest write; the public list stays cached (REQ-604).
+    if http::is_lease_detail_path(&c.path) || (c.path == "/api/v1/leases" && c.query("mine") == Some("1")) {
         return handler(ctx, c);
     }
     if c.path == SNAPSHOT_PATH && ctx.app.snapshots.get().is_some() {
-        let body = |s: &BuiltSnapshot| Ok(snapshot_service::reply(s, c.header("accept-encoding").as_deref(), ctx.now()));
+        let body = |s: &BuiltSnapshot| Ok(snapshot_service::reply(s, c.header("accept-encoding").as_deref(), c.header("if-none-match").as_deref(), ctx.now()));
         let mut waited = c.again;
         loop {
             match SnapshotService::look(&ctx.app, waited) {
@@ -644,7 +702,12 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         return Ok(r);
     }
     let gzip = if r.body.len() < GZIP_CACHE_MIN_BYTES { None } else { Some(snapshot_service::gzip(&r.body)?) };
-    let r = CachedReply { status: r.status, body: r.body, gzip };
+    let etag = (r.status == 200).then(|| {
+        if page_etag_path(&c.path) { Some(semantic_etag(r.body.as_ref())) }
+        else if c.path == SNAPSHOT_PATH { Some(etag_for(r.body.as_ref())) }
+        else { None }
+    }).flatten();
+    let r = CachedReply { status: r.status, body: r.body, gzip, etag };
     ctx.app.cache.lock().set(&key, r.clone(), ctx.now());
     Ok(shared_reply(c, r, CACHE_MS / 1000))
 }
