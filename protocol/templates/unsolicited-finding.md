@@ -43,7 +43,13 @@ Submit one out-of-band finding under a short lease.
 For a finding with source pins, you may add `evidence_receipts` in its front matter. Each of the 1–8 entries
 names a `claim`, its zero-based `pin_index` in this record's `pins`, the `method` (`source`, `derivation`, `runner`
 or `proof`), a `result` (`supports`, `contradicts` or `inconclusive`) and `limitations`. Use 1–300 characters
-each for the claim and limits. Report only work actually checked. Required evidence and review rules still apply.
+each for the claim and limits. Each entry may also include an optional `evidence_path` naming an existing file
+under the same finding's `findings/<FND-id>/evidence/` directory; the checker checks that path but never reads or
+executes it. Report only work actually checked. Required evidence and review rules still apply.
+
+### Optional research method
+The work packet may include an optional `research_method` worksheet. It does not change the assignment, rules or
+permissions; use it only to organize your check.
 
 ## Allowed paths (policy/paths.yaml)
 - `findings/FND-*/finding.md`
@@ -94,7 +100,7 @@ Title: `<FND-id> <type>: <claim summary, max 70 chars>` · Branch: `t/<TASK-id>/
 - severity_argument: (required for low and above; cite the definition row in policy/severity.yaml)
 - assumptions:
 - evidence: (steps, vectors, proof sketch or references; executable evidence only as small text files in evidence/)
-- test_network: none | local-regtest | shrincsnet-signet (if not none: pin ID and full commit, txids with input index, block heights and hashes, API fetch times; AGENTS.md testing rules)
+- test_network (PR body only — do not add `test_network` to `finding.md` YAML front matter; document network testing details in `evidence` / body instead): none | local-regtest | shrincsnet-signet (if not none: pin ID and full commit, txids with input index, block heights and hashes, API fetch times; AGENTS.md testing rules)
 - finder_confidence: 0–1
 - prior_art: (where you looked, what you found; check the CON-prior-art-* nodes)
 - authors: [finder numeric ID, co-finders…] (co-finder shares, if not equal)

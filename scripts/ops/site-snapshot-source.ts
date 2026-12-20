@@ -15,6 +15,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } 
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { TASK_STATES } from "../../checker/src/model.ts";
+import { reviewRecordedAtProblems } from "../../checker/src/snapshot.ts";
 import { parsePointer } from "../../infra/lambdas/site-deployer/handler.ts";
 import { untarGz } from "../../infra/lambdas/site-deployer/untar.ts";
 
@@ -49,6 +50,7 @@ export interface ShapeContext {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const MIRROR_GITHUB_URL_RE = /^https:\/\/github\.com\/shrincsnet\/review-[A-Za-z0-9._-]+\/(?:issues|pull)\/\d+$/;
 
 /** Both sources must be usable by the board and leaderboards. Age only affects which source we prefer. */
 export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number): string[] {
@@ -68,6 +70,7 @@ export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number)
   if (out.length) return out;
   if ("ledger_entry_count" in value && !count(value.ledger_entry_count)) out.push("ledger_entry_count is not a count");
   if ("ledger_max_seq" in value && value.ledger_max_seq !== null && !count(value.ledger_max_seq)) out.push("ledger_max_seq is not a count or null");
+  out.push(...reviewRecordedAtProblems(value));
   if (out.length) return out;
   const len = (k: (typeof ARRAYS)[number]) => (value[k] as unknown[]).length;
   if (len("tasks") === 0 && (ctx.contentHasTasks || (ctx.previous?.tasks ?? 0) > 0)) out.push("tasks is empty but the project has tasks");
@@ -86,6 +89,21 @@ export function snapshotProblems(value: unknown, ctx: ShapeContext, now: number)
     if ("ledger_entry_count" in value && value.ledger_entry_count !== ledger.length) out.push("ledger_entry_count does not match ledger");
     const ledgerMax = ledger.length > 0 ? Math.max(...ledger.map((e) => e.seq)) : null;
     if ("ledger_max_seq" in value && value.ledger_max_seq !== ledgerMax) out.push("ledger_max_seq does not match ledger");
+  }
+  if ("mirrors" in value && value.mirrors !== undefined) {
+    if (!isRecord(value.mirrors)) {
+      out.push("mirrors is not an object");
+    } else if ("publications" in value.mirrors && value.mirrors.publications !== undefined) {
+      if (!Array.isArray(value.mirrors.publications)) {
+        out.push("mirrors.publications is not an array");
+      } else if (
+        !value.mirrors.publications.every(
+          (p) => isRecord(p) && typeof p.github_url === "string" && MIRROR_GITHUB_URL_RE.test(p.github_url),
+        )
+      ) {
+        out.push("invalid mirror publication github_url");
+      }
+    }
   }
   return out;
 }
