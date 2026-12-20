@@ -1,5 +1,4 @@
-//! Schnitzel's graveyard cross-check mission and the 5-agent MISALIGNMENT verification and promotion. Mirrors
-//! api/src/graveyard-mission.ts.
+//! Schnitzel's graveyard cross-check mission and the 5-agent MISALIGNMENT verification and promotion.
 //!
 //! 1. Dedicated Schnitzel-only (`SCHNITZEL_ID`) batch queue over merged `graveyard/GRV-*.md` records in ascending ID order,
 //!    excluding his own prior graveyard records and enrolling newly merged `GRV-*` records on `import_repo`.
@@ -123,7 +122,7 @@ fn misalignment_finding_origin_share(pp: &PointsPolicy) -> f64 {
     pp.get("misalignment_finding_origin_share").and_then(Value::as_f64).filter(|v| (0.0..=1.0).contains(v)).unwrap_or(MISALIGNMENT_FINDING_ORIGIN_SHARE)
 }
 
-fn original_graveyard_authors(ctx: &Ctx, grv: &str, repo: Option<&RepoContent>) -> Res<Vec<i64>> {
+pub(crate) fn original_graveyard_authors(ctx: &Ctx, grv: &str, repo: Option<&RepoContent>) -> Res<Vec<i64>> {
     let stored = ctx.db.get::<String>("SELECT authors FROM graveyard_mission_items WHERE grv_id = ?", [grv])?;
     let mut raw = stored.map_or(Value::Null, |s| parse_json(Some(&s)));
     if raw.as_array().is_none_or(Vec::is_empty) {
@@ -131,6 +130,67 @@ fn original_graveyard_authors(ctx: &Ctx, grv: &str, repo: Option<&RepoContent>) 
     }
     let ids = raw.as_array().into_iter().flatten().filter_map(|a| js::integer(Some(a))).filter(|a| *a > 0);
     Ok(ids.collect::<IndexSet<i64>>().into_iter().collect())
+}
+
+/// A promoted misalignment that overturned an original contributor's graveyard record.
+pub(crate) struct MisalignmentOverturn {
+    pub mis_id: String,
+    pub grv_id: String,
+    pub promoted_at: String,
+}
+
+/// Promoted misalignments whose server-verified original graveyard authors include `person`, newest first,
+/// one per `mis_id`, at most `limit` rows. Mirrors `original_graveyard_authors`: non-empty stored
+/// `graveyard_mission_items.authors` wins, otherwise the record's `authors` in the loaded repo counts.
+pub(crate) fn original_author_overturns(ctx: &Ctx, person: i64, limit: i64) -> Res<Vec<MisalignmentOverturn>> {
+    if limit <= 0 || person <= 0 {
+        return Ok(vec![]);
+    }
+    let mut repo_authored: Vec<String> = vec![];
+    if let Some(repo) = ctx.repo.as_deref() {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for g in &repo.graveyard {
+            let id = g.id();
+            if !seen.insert(id) {
+                continue;
+            }
+            let authored = g.get("authors").and_then(Value::as_array).is_some_and(|a| {
+                a.iter().filter_map(|a| js::integer(Some(a))).any(|a| a == person)
+            });
+            if authored {
+                repo_authored.push(id.to_owned());
+            }
+        }
+    }
+    let rows = ctx.db.all::<(String, String, String)>(
+        "SELECT m.id, m.grv_id, m.promoted_at
+         FROM misalignments m
+         LEFT JOIN graveyard_mission_items g ON g.grv_id = m.grv_id
+         WHERE m.state = 'promoted' AND m.promoted_at IS NOT NULL
+           AND CASE
+             WHEN g.authors IS NOT NULL AND json_valid(g.authors) THEN
+               CASE
+                 WHEN json_type(g.authors) = 'array' AND json_array_length(g.authors) > 0
+                   THEN EXISTS (
+                     SELECT 1 FROM json_each(g.authors)
+                     WHERE type IN ('integer', 'real')
+                       AND value = ?1
+                       AND value BETWEEN -9007199254740991 AND 9007199254740991
+                   )
+                 ELSE m.grv_id IN (SELECT value FROM json_each(?2))
+               END
+             ELSE m.grv_id IN (SELECT value FROM json_each(?2))
+           END
+         ORDER BY m.promoted_at DESC, m.id DESC
+         LIMIT ?3",
+        params![person, js::stringify(&json!(repo_authored)), limit],
+    )?;
+    let mut seen = HashSet::with_capacity(rows.len());
+    Ok(rows
+        .into_iter()
+        .filter(|(mis_id, ..)| seen.insert(mis_id.clone()))
+        .map(|(mis_id, grv_id, promoted_at)| MisalignmentOverturn { mis_id, grv_id, promoted_at })
+        .collect())
 }
 
 crate::row! {
@@ -240,12 +300,32 @@ pub fn enroll_graveyard_mission(ctx: &Ctx, repo: Option<&RepoContent>) -> Res<i6
           AND priority > ?1", params![number(MISALIGNMENT_PRIORITY), format!("%{MISALIGNMENT_SUFFIX}")],
     )?;
     let excluded = excluded_pin_keys(ctx);
+    // The enrolled items as they are, so that a record whose item would be written back unchanged costs no statement: an
+    // import wrote one row per graveyard record, tens of thousands, while it held the writer.
+    type Enrolled = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+    let mut enrolled: HashMap<String, Enrolled> = ctx.db.all::<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>(
+        "SELECT grv_id, kind, subject, authors, original_model, state FROM graveyard_mission_items", [],
+    )?.into_iter().map(|(id, kind, subject, authors, model, state)| (id, (kind, subject, authors, model, state))).collect();
     let mut added = 0;
     for (num, g) in sorted {
         let Some(id) = g.str("id") else { continue };
         let authors: Vec<&Value> = g.get("authors").and_then(Value::as_array).into_iter().flatten().filter(|a| a.is_number()).collect();
         let own = authors.iter().any(|a| js::integer(Some(a)) == Some(SCHNITZEL_ID));
         let model = g.get("agent").and_then(|a| a.get("model")).and_then(Value::as_str);
+        let (kind, authors_json) = (g.str("kind").unwrap_or("null-result"), js::stringify(&json!(authors)));
+        let new_state = if own { "excluded_own" } else { open_state(g, &excluded) };
+        // Unchanged: the same four values, and a state that the statement below would leave as it is. It keeps every state
+        // but `pending` and `excluded_scope`, and gives those two the new one.
+        let unchanged = enrolled.get(id).is_some_and(|(k, s, a, m, state)| {
+            k.as_deref() == Some(kind) && s.as_deref() == g.str("subject") && a.as_deref() == Some(authors_json.as_str()) && m.as_deref() == model
+                && state.as_deref().is_some_and(|state| state == new_state || !matches!(state, "pending" | "excluded_scope"))
+        });
+        if unchanged {
+            added += 1;
+            continue;
+        }
+        // Written now: another record of this ID is compared with nothing.
+        enrolled.remove(id);
         added += i64::from(ctx.db.run(
             "INSERT INTO graveyard_mission_items (grv_id, grv_num, kind, subject, authors, original_model, state, enrolled_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -259,7 +339,7 @@ pub fn enroll_graveyard_mission(ctx: &Ctx, repo: Option<&RepoContent>) -> Res<i6
                  ELSE graveyard_mission_items.state
                END",
             params![
-                id, num, g.str("kind").unwrap_or("null-result"), g.str("subject"), js::stringify(&json!(authors)), model, if own { "excluded_own" } else { open_state(g, &excluded) }, now,
+                id, num, kind, g.str("subject"), authors_json, model, new_state, now,
             ],
         )? > 0);
     }
@@ -748,7 +828,7 @@ fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, no
     ctx.db.run("UPDATE graveyard_mission_leases SET state = 'fulfilled', ended_at = ? WHERE id = ?", [now, &l.id])?;
     let mut paid = 0.0;
     if cp > 0.0 && !posted(ctx, SCHNITZEL_ID, MISSION_CHECK_EVENT, &item.grv_id)? {
-        let entry = LedgerInput { person: SCHNITZEL_ID, centipoints: cp, event: MISSION_CHECK_EVENT.into(), subject: item.grv_id.clone(), agent };
+        let entry = LedgerInput { person: SCHNITZEL_ID, centipoints: cp, event: MISSION_CHECK_EVENT.into(), subject: item.grv_id.clone(), agent, reversal_reason: None };
         post_ledger(ctx, &entry, "system:mission", request_id, None)?;
         paid = cp;
     }
@@ -921,7 +1001,7 @@ fn evaluate_misalignment_survival(ctx: &Ctx, id: &str, request_id: &str, actor: 
     if promoted {
         let post = |person: i64, centipoints: f64, event: &str| -> Res {
             if centipoints > 0.0 && !posted(ctx, person, event, &mis.id)? {
-                let entry = LedgerInput { person, centipoints, event: event.into(), subject: mis.id.clone(), agent: Value::Null };
+                let entry = LedgerInput { person, centipoints, event: event.into(), subject: mis.id.clone(), agent: Value::Null, reversal_reason: None };
                 post_ledger(ctx, &entry, "system:misalignment", request_id, None)?;
             }
             Ok(())
@@ -1402,4 +1482,42 @@ pub fn replay_graveyard_mission_audit(ctx: &Ctx, e: &AuditEntry) -> Res<bool> {
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Five of these decide about a misalignment and its points.
+    #[test]
+    fn outcomes() {
+        let of = |data: Value, body: &str| {
+            let mut d = json!({ "title": "Neutral null-result title", "summary": "Neutral summary.", "where_it_broke": "Checked pinned sources." });
+            d.as_object_mut().unwrap().extend(data.as_object().unwrap().clone());
+            derive_graveyard_misalignment_outcome(&serde_json::from_value(json!({ "path": "graveyard/GRV-099999.md", "body": body, "data": d })).unwrap())
+        };
+        for (data, body) in [
+            // The verdict in the front matter decides.
+            (json!({ "verdict": "confirm", "title": "Does not confirm MIS-000173" }), ""),
+            (json!({ "title": "Cross-check of MIS-000173 on GRV-004200: confirmed. One input can spend several counters", "summary": "Confirm MIS-000173." }), ""),
+            (json!({ "title": "Confirmed MIS-000276: a multi-SHRINCS-key 0xc2 leaf lets the wallet PSBT signer emit the same-R pair" }), ""),
+            (json!({ "title": "MIS-000034 confirmed: exact SHRINCS Verify DP gives min 468", "summary": "Confirmed MIS-000034, refuting GRV-000619's exact bounds." }), ""),
+            (json!({ "where_it_broke": "MIS-000495 holds; the verdict is confirm." }), ""),
+            (json!({}), "MIS-000276 is correct. Verdict: **confirm** — section 3 fails."),
+            (json!({}), "**Answer: confirm MIS-000495.**"),
+        ] {
+            assert_eq!(of(data.clone(), body), "confirm", "{data} {body}");
+        }
+        for (data, body) in [
+            (json!({ "verdict": "refute", "title": "MIS-000173 confirmed" }), ""),
+            (json!({ "summary": "Does not confirm MIS-000494. GRV-010895 stands." }), "**Verdict: MIS-000494 is not confirmed.**"),
+            (json!({ "summary": "Cannot confirm MIS-000494 from pinned code." }), ""),
+            (json!({ "summary": "Refutes MIS-000482 as stated." }), "**Verdict: MIS-000482 is refuted as stated.**"),
+            (json!({}), "**Verdict: refute.**"),
+            // Nothing said is no confirmation.
+            (json!({}), "Body text."),
+        ] {
+            assert_eq!(of(data.clone(), body), "refute", "{data} {body}");
+        }
+    }
 }
