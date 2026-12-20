@@ -1,5 +1,4 @@
-//! The server: startup, the clients behind `Outbound`, the HTTP listener, the jobs of the workers and the shutdown. Mirrors
-//! api/src/server.ts and api/src/server-runtime.ts.
+//! The server: startup, the clients behind `Outbound`, the HTTP listener, the jobs of the workers and the shutdown.
 //!
 //! # Threads and limits
 //!
@@ -24,7 +23,7 @@
 //! connection of its own.
 use crate::{
     api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Call, Lane, Stopped, refusal}, autoreview, aws::{Lambda, system_now}, checker::loader,
-    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, Shared, open_db, open_reader},
+    contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, DbOptions, Shared, open_db_with, open_reader},
     github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply}, http_client::{Http, Stop},
     issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, mutation_boundary::{Door, at_the_door}, leases::{apply_worker_outage_grace, sweep}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
     snapshot::export_data, snapshot_service::SnapshotService, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res},
@@ -145,8 +144,11 @@ impl Outbound for Clients {
 const WRITES: usize = 128;
 /// Threads for handlers and jobs. More than the sum of the limits, so that none of them waits for a thread.
 pub const BLOCKING_THREADS: usize = 320;
-/// Bun's `idleTimeout` in server.ts. Above two GitHub calls in a row, so that their 503 still reaches the client.
-const IDLE: Duration = Duration::from_secs(30);
+/// Socket idle timeout (#59497): just below CloudFront's 60 s `origin_read_timeout`, leaving ample headroom after the
+/// 20 s pre-execution wait budget (`turns::PATIENCE`) so live writes never drop mid-response.
+const IDLE: Duration = Duration::from_secs(55);
+/// Slow-header protection (T-06): keep request header reads capped at 30 s independently of `IDLE`.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_TIME: Duration = Duration::from_secs(60);
 /// Connections for the checks of `at_the_door`, and how long a request waits for one. Each check reads a session and a person.
 const DOORS: usize = 4;
@@ -258,12 +260,17 @@ impl Server {
 
     /// The answer to a write that cannot wait any longer.
     fn busy(&self, call: &Call) -> Reply {
+        self.app.record_write_refusal();
         refusal(&call.c, turns::busy().into())
     }
 
     /// One of the steps before a request may cost something. They have connections of their own: commands must not wait for public reads.
-    async fn at_the_door(self: &Arc<Self>, mut call: Call, active: Active, step: fn(&Ctx, &mut Call) -> Res) -> Result<(Call, Active), Reply> {
-        let permit = tokio::select! { biased; () = self.stop.wait() => return Err(self.aborted(&call, "request-aborted")), p = timeout(DOOR_TIME, self.at_doors.acquire()) => p };
+    async fn at_the_door(self: &Arc<Self>, mut call: Call, active: Active, step: fn(&Ctx, &mut Call) -> Res, deadline: Option<tokio::time::Instant>) -> Result<(Call, Active), Reply> {
+        let wait = match deadline {
+            Some(until) => until.min(tokio::time::Instant::now() + DOOR_TIME),
+            None => tokio::time::Instant::now() + DOOR_TIME,
+        };
+        let permit = tokio::select! { biased; () = self.stop.wait() => return Err(self.aborted(&call, "request-aborted")), p = timeout_at(wait, self.at_doors.acquire()) => p };
         let Ok(Ok(permit)) = permit else { return Err(self.busy(&call)) };
         permit.forget();
         let (this, permit) = (self.clone(), Permit(self.clone(), |s| &s.at_doors));
@@ -275,8 +282,7 @@ impl Server {
     }
 
     /// Answers a request on a reader. What others make for it, it waits for without the reader and without a thread.
-    async fn read(self: &Arc<Self>, mut call: Call, mut active: Active) -> Reply {
-        let until = tokio::time::Instant::now() + turns::PATIENCE;
+    async fn read(self: &Arc<Self>, mut call: Call, mut active: Active, until: tokio::time::Instant) -> Reply {
         let mut waited_out = false;
         loop {
             // While it waits here, a request whose client goes away is dropped.
@@ -292,7 +298,7 @@ impl Server {
             });
             let latch = match read.await {
                 Ok((Ok(reply), _)) => return reply,
-                Ok((Err(Stopped::Write(call)), active)) => return self.write(Class::Quick, call, active).await,
+                Ok((Err(Stopped::Write(call)), active)) => return self.write(Class::Quick, call, active, until).await,
                 Ok((Err(Stopped::Wait(again, latch)), still)) => { (call, active) = (again, still); latch }
                 Err(_) => return failed(),
             };
@@ -304,21 +310,22 @@ impl Server {
         }
     }
 
-    /// Answers a request on the writer when its turn comes.
-    async fn write(self: &Arc<Self>, class: Class, mut call: Call, mut active: Active) -> Reply {
+    /// Answers a request on the writer when its turn comes, sharing one pre-execution `until` deadline across all
+    /// wait/prepare rounds so multi-round waits return `503 writes-overloaded` cleanly well below `IDLE` (#59497).
+    async fn write(self: &Arc<Self>, class: Class, mut call: Call, mut active: Active, until: tokio::time::Instant) -> Reply {
         // Held until the answer, or until the client is gone: it counts whatever the request waits for.
         let Some(admitted) = self.turns.admit(class) else { return self.busy(&call) };
         let admitted = Arc::new(admitted);
         // Content that comes in while it waits has to be prepared again. After the last round the request does that itself.
         for round in 0.. {
-            let waited = timeout(turns::PATIENCE, async {
+            let waited = timeout_at(until, async {
                 // The permit comes first: whoever has the turn waits for nothing but the jobs.
                 let permit = if class == Class::Other { Some(WritePermit::get(self).await?) } else { None };
                 Some((self.turns.enter(class).turn().await?, permit))
             });
             // While it waits here, a request whose client goes away is dropped. The stop comes first, also when the turn arrives with
             // it: nothing has begun. A turn that was sent meanwhile goes on to the next one when `waited` is dropped, and in
-            // `timeout` the turn comes before the end of the time.
+            // `timeout_at` the turn comes before the end of the time.
             let waited = tokio::select! {
                 biased;
                 () = self.stop.wait() => return self.aborted(&call, "request-aborted"),
@@ -345,7 +352,7 @@ impl Server {
                 Err(_) => return failed(),
             }
             // It needs a reader. When the public reads have them all for that long, the client can come again.
-            if timeout(turns::PATIENCE, self.prepare()).await.is_err() {
+            if timeout_at(until, self.prepare()).await.is_err() {
                 return self.busy(&call);
             }
         }
@@ -406,7 +413,7 @@ impl Server {
         }
         match app::from_cache(&self.app, &mut call) { Ok(None) => {} Ok(Some(reply)) => return sent(reply), Err(e) => return sent(refusal(&call.c, e)) }
         if app::has_front(call.route) {
-            (call, active) = match self.at_the_door(call, active, app::front).await { Ok(next) => next, Err(reply) => return sent(reply) };
+            (call, active) = match self.at_the_door(call, active, app::front, None).await { Ok(next) => next, Err(reply) => return sent(reply) };
         }
         if has_body {
             let limit = body_limit(&call.c.raw.path);
@@ -427,14 +434,15 @@ impl Server {
                 out = timeout(BODY_TIME, read) => match out { Ok(Ok(b)) => b, Ok(Err(())) => return bare(400), Err(_) => return bare(408) },
             };
         }
+        // Single request-level pre-execution wait budget shared across door check, idempotency wait, and all write/prepare rounds (#59497).
+        let until = tokio::time::Instant::now() + turns::PATIENCE;
         if let Err(e) = app::check_signed(&self.app, &call) {
             return sent(refusal(&call.c, e));
         }
         if app::has_check(call.route) {
-            (call, active) = match self.at_the_door(call, active, app::check).await { Ok(next) => next, Err(reply) => return sent(reply) };
+            (call, active) = match self.at_the_door(call, active, app::check, Some(until)).await { Ok(next) => next, Err(reply) => return sent(reply) };
         }
         // A request that repeats another waits for that one here, without a place at the writer.
-        let until = tokio::time::Instant::now() + turns::PATIENCE;
         while let (None, Some(who)) = (&call.c.claim, &call.identity) {
             let repeat = match at_the_door(&self.app, &call.c, who) { Door::Open(claim) => { call.c.claim = claim; break } Door::Wait(repeat) => repeat, Door::Full => return sent(self.busy(&call)) };
             call.c.claim = tokio::select! {
@@ -444,9 +452,9 @@ impl Server {
             };
         }
         sent(if app::lane(&self.app, &call) == Lane::Write {
-            self.write(class_of(call.route.method, call.route.path), call, active).await
+            self.write(class_of(call.route.method, call.route.path), call, active, until).await
         } else {
-            self.read(call, active).await
+            self.read(call, active, until).await
         })
     }
 }
@@ -514,7 +522,8 @@ impl AsyncWrite for Watched {
         self.stream.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let p = Pin::new(&mut self.stream).poll_flush(cx);
+        self.watch(cx, p)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
@@ -547,7 +556,7 @@ impl HttpListener {
                 let _ = stream.set_nodelay(true);
                 let server = server.clone();
                 let service = service_fn(move |req| { let server = server.clone(); async move { Ok::<_, Infallible>(server.handle(req).await) } });
-                let connection = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(idle).max_buf_size(16 << 10)
+                let connection = http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(idle.min(HEADER_READ_TIMEOUT)).max_buf_size(16 << 10)
                     .serve_connection(TokioIo::new(Watched::new(stream, idle)), service);
                 let (connection, forced) = (graceful.watch(connection), forced.clone());
                 tokio::spawn(async move {
@@ -654,7 +663,7 @@ fn clients(s: &mut Settings, stop: &Stop, hooks: &Hooks, log: &Log) -> Result<(C
             http: http.clone(), web: i.web, api, client_id: i.client_id, client_secret: i.client_secret, callback_url: format!("{}/auth/github/callback", s.config.site_origin),
             app_token: read.clone(), timeout: GITHUB_TIMEOUT,
         }),
-        issue_filer: broker.filter(|_| s.issue_filer_absence.is_none()).zip(api.clone()).map(|(broker, api)| BrokerIssueFiler { http: http.clone(), api, repo: repo.clone(), broker, timeout: ISSUE_FILER_TIMEOUT }),
+        issue_filer: broker.filter(|_| s.issue_filer_absence.is_none()).zip(api.clone()).map(|(broker, api)| BrokerIssueFiler { http: http.clone(), api, repo: repo.clone(), broker, timeout: ISSUE_FILER_TIMEOUT, mode: o.broker_reporter_mode }),
         // Needs a read credential: anonymous reads are too few to spend here.
         pull_reader: read.clone().zip(api.clone()).map(|(credential, api)| GitHubPullReader { http: http.clone(), api, repo: repo.clone(), credential, timeout: GITHUB_TIMEOUT }),
         reviewer: lambda.filter(|_| s.auto_review.is_some()),
@@ -718,12 +727,13 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         if let Some(sync) = &s.content_sync && std::fs::create_dir_all(&sync.state_dir).is_err() {
             hook("ALERT content-sync-failed {\"msg\":\"content-sync.state_dir_unavailable\"}");
         }
-        let writer = open_db(Some(&s.db_path)).map_err(shown)?;
+        let writer = open_db_with(Some(&s.db_path), DbOptions { wal_autocheckpoint: s.sqlite_wal_autocheckpoint }).map_err(shown)?;
         // More than cores: some of them wait while another makes an index that all of them need.
         let readers = 2 * std::thread::available_parallelism().map_or(4, usize::from);
         let reader = || open_reader(&s.db_path).map_err(shown);
         let doors = (0..DOORS).map(|_| reader()).collect::<Result<_, _>>()?;
-        let content = Content { policy: loader::load_policy(root)?.into(), governance: loader::load_governance(root)?.into(), repo: None, repo_root: root.to_string_lossy().into() };
+        let (policy, governance) = loader::load_rules(root)?;
+        let content = Content { policy: policy.into(), governance: governance.into(), repo: None, repo_root: root.to_string_lossy().into() };
         let host = System { fixed_now: s.fixed_now };
         let flags = Flags {
             auto_review: s.auto_review.as_ref().map(|r| json!({ "functionName": r.function, "model": r.model, "maxInFlight": js::num(r.max_in_flight), "onResult": true, "scheduleResettle": true })),
