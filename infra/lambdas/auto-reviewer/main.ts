@@ -2,7 +2,7 @@
 // API's public origin are reached directly. Env: AUTO_REVIEW_MODELS (comma-separated review panel, cheapest first;
 // default DEFAULT_PANEL), TASK_API_BASE, INTERNAL_HMAC_SECRET_ARN, AWS_REGION; prices from policy/orchestrator.yaml
 // bundled at build. A single model in AUTO_REVIEW_MODELS (or the older AUTO_REVIEW_MODEL) is the original one-model path.
-import { BedrockRuntimeClient, ConverseCommand } from "@aws-sdk/client-bedrock-runtime";
+import { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
 import { SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { autoReviewDeliveryKey, type AutoReviewJob } from "@shrincs/checker";
 import * as Duration from "effect/Duration";
@@ -10,10 +10,12 @@ import * as Effect from "effect/Effect";
 import * as Random from "effect/Random";
 import * as Schedule from "effect/Schedule";
 import { CachedSecretStore } from "../lib/aws/secrets.ts";
+import { makeLogger } from "../lib/env.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import { SessionProvider, sessionSecretArn } from "../orchestrator/session.ts";
-import { BedrockProvider, type ConverseClient, type ConverseOutput } from "../orchestrator/providers.ts";
+import { PromptCachingBedrockProvider } from "./bedrock.ts";
 import { handle } from "./handler.ts";
+import { decodeCitationBytesAsync } from "./pdf.ts";
 
 export const REQUIRED_ENV = ["TASK_API_BASE", "INTERNAL_HMAC_SECRET_ARN", "AWS_REGION"] as const;
 /**
@@ -45,11 +47,13 @@ export const PRICES: Record<string, { input: number; output: number; cache_read:
 };
 /**
  * Output caps. Reasoning models return thinking blocks that count as output tokens before the JSON answer, so 4,000
- * tokens can end a review mid-thought (stop reason max_tokens, invalid output). Only tokens used are billed; the cap
- * only raises the worst case reserved before each call.
+ * tokens can end a review mid-thought (stop reason max_tokens, invalid output). At 16,000, Ergo 1.0 still spent the whole
+ * budget thinking and produced `not JSON` on 17 of 30 invalid outputs in production (2026-12-19), so its cap is 32,000:
+ * enough headroom for the thinking plus a full JSON answer. Only tokens used are billed; the cap only raises the worst
+ * case reserved before each call (32,000 output tokens at $3/M is $0.096, well inside the $2 item budget).
  */
 export const MAX_OUTPUT_TOKENS: Record<string, number> = {
-  "global.amazon.ergo-1.0": 16_000,
+  "global.amazon.ergo-1.0": 32_000,
   "global.xai.grok-4.7": 16_000,
   "global.moonshotai.kimi-k3.1": 16_000,
   "global.zai.glm-5.4": 16_000,
@@ -109,14 +113,14 @@ const fetchCappedTextOnce = Effect.fnUntraced(function* (url: string, fetchImpl:
       reader.releaseLock();
     })),
   );
-  return yield* Effect.tryPromise({ try: () => readCitationText(reader), catch: (error) => error });
+  return yield* Effect.tryPromise({ try: (signal) => readCitationText(reader, url, signal), catch: (error) => error });
 }, Effect.scoped, Effect.timeoutOrElse({
   duration: CITATION_FETCH_TIMEOUT,
   // Same failure AbortSignal.timeout gave: no status (so it is retried) and the same review note.
   orElse: () => Effect.fail(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
 }));
 
-async function readCitationText(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
+async function readCitationText(reader: ReadableStreamDefaultReader<Uint8Array>, url: string, signal?: AbortSignal): Promise<string> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   while (true) {
@@ -126,7 +130,9 @@ async function readCitationText(reader: ReadableStreamDefaultReader<Uint8Array>)
     if (total > MAX_FETCH_BYTES) throw new Error(`response exceeds ${MAX_FETCH_BYTES} bytes`);
     chunks.push(value);
   }
-  return Buffer.concat(chunks, total).toString("utf8");
+  // PDF pins arrive as raw bytes (often FlateDecode streams): detect before UTF-8 decoding and extract page text
+  // off the event loop in a worker thread.
+  return decodeCitationBytesAsync(Buffer.concat(chunks, total), url, signal ? { signal } : {});
 }
 
 const citationFetchRetry = Schedule.exponential(250).pipe(
@@ -157,6 +163,26 @@ export function fetchCappedText(url: string, fetchImpl: CitationFetch = fetch): 
 export const TASK_API_TIMEOUT_MS = 25_000;
 export const TASK_API_RETRIES = 4;
 
+const logger = makeLogger({ fn: "auto-reviewer" });
+
+function emitLogLine(line: string): void {
+  if (line.startsWith("ALERT ")) {
+    logger.error(line);
+    return;
+  }
+  try {
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.msg === "string") {
+      const { msg, ...fields } = parsed;
+      logger.info(msg, fields);
+      return;
+    }
+  } catch {
+    // plain log line
+  }
+  logger.info(line);
+}
+
 let cachedClients: { region: string; base: string; bedrock: BedrockRuntimeClient; secrets: CachedSecretStore; api: TaskApiClient } | undefined;
 
 function getClients(region: string, base: string, secretArn: string) {
@@ -167,7 +193,7 @@ function getClients(region: string, base: string, secretArn: string) {
       base, secret: () => secrets.getString(secretArn),
       timeoutMs: TASK_API_TIMEOUT_MS, retries: TASK_API_RETRIES,
       onPostEventTimeout: ({ phase, retryCount, timeoutMs, elapsedMs }) => {
-        console.warn(JSON.stringify({ msg: "auto_review.report_timeout", phase, retryCount, timeoutMs, elapsedMs }));
+        logger.warn("auto_review.report_timeout", { phase, retryCount, timeoutMs, elapsedMs });
       },
     });
     cachedClients = { region, base, bedrock, secrets, api };
@@ -181,10 +207,9 @@ export async function handler(job: AutoReviewJob): Promise<Record<string, unknow
   const region = process.env.AWS_REGION as string;
   const models = panelModels(process.env, job.model);
   const { bedrock, api, secrets } = getClients(region, process.env.TASK_API_BASE as string, process.env.INTERNAL_HMAC_SECRET_ARN as string);
-  const converse: ConverseClient = { converse: async (input) => (await bedrock.send(new ConverseCommand(input))) as ConverseOutput };
   const sessionArn = sessionSecretArn(process.env.SESSION_SECRET_ARN, process.env.INTERNAL_HMAC_SECRET_ARN as string);
   const panel = models.map((model) => ({
-    provider: sessionArn ? new SessionProvider(model, () => secrets.getString(sessionArn), fetch, "review") : new BedrockProvider(converse, model),
+    provider: sessionArn ? new SessionProvider(model, () => secrets.getString(sessionArn), fetch, "review") : new PromptCachingBedrockProvider(bedrock, model),
     price: PRICES[`bedrock:${model}`],
     ...(MAX_OUTPUT_TOKENS[model] ? { maxOutputTokens: MAX_OUTPUT_TOKENS[model] } : {}),
   }));
@@ -194,5 +219,6 @@ export async function handler(job: AutoReviewJob): Promise<Record<string, unknow
     report: async (ev) => {
       await api.postEvent(ev, autoReviewDeliveryKey(job));
     },
+    log: emitLogLine,
   });
 }
