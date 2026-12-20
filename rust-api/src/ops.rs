@@ -1,16 +1,16 @@
-//! Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations. Mirrors api/src/ops.ts.
+//! Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 //! `report`, `confirmHuman` and `acceptAnswer` go into ops_community.rs (part 7).
 use crate::attestations::record_execution_attestation;
 use crate::mirror_feedback::{record_mirror_feedback, record_mirror_published};
 use crate::{
-    audit::{AuditInput, append_audit}, autoreview::apply_result, checker::internal_hmac::{HmacHeaders, RequestBinding, verify_internal}, context::Ctx,
+    audit::{AuditInput, append_audit}, autoreview::apply_result, checker::{internal_hmac::{HmacHeaders, InternalTier, RequestBinding, verify_internal_tiered}, replenish::replenish_policy}, context::Ctx,
     controls::{delete_control, get_control, set_control}, db::{bind, number},
     implementers::{offer_for, operator_audit, operator_audit_entries, pending_roster, reservations, reserve, verify_fixed}, internal::release_on_close, js, ledger_reads::{read_ledger_entries, read_ledger_watermark},
     leases::{in_grace, lease_public, lease_row, link_submission, void_foreign_submissions}, onboarding::standing,
     people::{
         REVERSAL_EVENT, effective_tier, is_badge, is_maintainer, limits, limits_key, on_probation, person_row, public_exception, public_implementer, refresh_tier, require_person, sync_exception,
     },
-    questions::review_questions, tasks::{closed_as_decided, import_repo, record_review_history, retired_as_answered, settle_answered}, throughput::{EMERGENCY_MAX_DAYS, throughput},
+    questions::review_questions, replenish::SOURCING_SUFFIX, tasks::{closed_as_decided, import_repo, record_review_history, retired_as_answered, settle_answered}, throughput::{EMERGENCY_MAX_DAYS, throughput},
     util::{
         ApiError, Category, DAY, Error, HOUR, Object, Res, aliased, canonical, invalid, iso, not_found, parse_object, sha256, string_array, strings, tier_rank, utc_day,
     },
@@ -82,13 +82,47 @@ pub fn update_profile(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -
 /// GET /me.
 pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     let p = sync_exception(ctx, require_person(ctx, person)?, request_id)?;
-    let since = iso(ctx.now() - 24 * HOUR);
+    let now = ctx.now();
+    let now_iso = iso(now);
+    let day = utc_day(now);
+    let resets_at = iso(now - now.rem_euclid(DAY) + DAY);
+    let since = iso(now - 24 * HOUR);
     let active = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'active'", [p.id])?;
     let non_submitted = ctx.db.count(
         "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ?", params![p.id, since],
     )?;
     let fulfilled = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'fulfilled'", [p.id])?;
+    // Report only headroom whose rules are enforced from these tables today. Point caps settle by acceptance day, not
+    // by the ledger's posting timestamp, so deriving them from today's ledger rows would misreport posting time.
+    let sourcing_like = format!("%{}", SOURCING_SUFFIX);
+    let (sourcing_used, sourcing_active) = ctx.db.get::<(i64, i64)>(
+        "SELECT
+           (SELECT COUNT(*) FROM leases l JOIN tasks t ON t.id = l.task
+             WHERE l.holder = ?1 AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ?2 AND substr(l.issued_at, 1, 10) = ?3),
+           (SELECT COUNT(*) FROM leases l JOIN tasks t ON t.id = l.task
+             WHERE l.holder = ?1 AND t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ?2 AND l.state = 'active')",
+        params![p.id, sourcing_like, day.as_str()],
+    )?.unwrap_or((0, 0));
+    let (picked_active, picked_pending) = ctx.db.get::<(i64, i64)>(
+        "SELECT
+           (SELECT COUNT(*) FROM leases WHERE holder = ?1 AND state = 'active' AND picked = 1),
+           (SELECT COUNT(*) FROM lease_reservations WHERE holder = ?1 AND state = 'pending' AND expires_at > ?2)",
+        params![p.id, now_iso.as_str()],
+    )?.unwrap_or((0, 0));
     let on_probation = on_probation(ctx, &p)?;
+    let lim = limits(ctx, &p, Some(on_probation))?;
+    let sourcing_policy = replenish_policy(&ctx.policy);
+    let max_picked = lim.max_picked_leases;
+    let remaining_picked = (max_picked - (picked_active + picked_pending) as f64).max(0.0);
+    let quota_state = json!({
+        "sourcing_tasks": {
+            "used": sourcing_used, "cap": js::num(sourcing_policy.per_person_tasks_per_day),
+            "concurrent_active": sourcing_active, "concurrent_cap": js::num(sourcing_policy.per_person_concurrent), "resets_at": resets_at.as_str(),
+        },
+        "picked_leases": {
+            "active": picked_active, "pending": picked_pending, "max": js::num(max_picked), "remaining": js::num(remaining_picked),
+        },
+    });
     let capability = parse_object(&p.capability);
     let tracks: Vec<String> = std::iter::once("general".to_owned()).chain(strings(capability.get("tracks")).into_iter().filter(|t| t != "general")).collect();
     let mut out = Object::new();
@@ -97,8 +131,9 @@ pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     out.extend(standing(ctx, &p)?);
     let rest = json!({
         "effective_tier": effective_tier(ctx, &p), "tier_inputs": Value::Object(parse_object(&p.tier_inputs)), "probation": on_probation,
-        "limits": limits(ctx, &p, Some(on_probation))?.to_json(),
+        "limits": lim.to_json(),
         "counters": { "active_leases": active, "non_submitted_releases_24h": non_submitted, "fulfilled_leases": fulfilled },
+        "quota_state": quota_state,
         "cooldown_until": p.cooldown_until, "badge": is_badge(ctx, p.id), "maintainer": is_maintainer(ctx, p.id), "exception": public_exception(ctx, p.id),
         "capability": capability, "eligible_tracks": tracks, "implementer": public_implementer(ctx, p.id)?,
         // A quiet, optional offer when a maintainer reserved the role for this person (ADR 0025). Ignoring it does nothing.
@@ -136,6 +171,8 @@ pub struct LedgerInput {
     pub event: String,
     pub subject: String,
     pub agent: Value,
+    /// Why a reversal entry stopped an earlier entry standing. None on ordinary rows and legacy reversals.
+    pub reversal_reason: Option<String>,
 }
 
 /// Post one ledger entry. SEAM: amounts come from the outcome engine (checker points rules) via /internal/events.
@@ -148,17 +185,21 @@ pub fn post_ledger(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, re
         let at = ctx.now_iso();
         let version = ctx.policy.at(&["points", "version"]).cloned().unwrap_or_default();
         let agent = js::truthy(Some(&e.agent)).then(|| js::stringify(&e.agent));
+        let reversal_reason = e.reversal_reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(|r| js::slice(r, 0, 1000).into_owned());
         ctx.db.run(
-            "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![seq, e.person, number(e.centipoints), e.event, e.subject, version.as_str(), at, agent, reverses],
+            "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![seq, e.person, number(e.centipoints), e.event, e.subject, version.as_str(), at, agent, reverses, reversal_reason.as_deref()],
         )?;
+        let mut data = json!({
+            "seq": seq, "person": e.person, "centipoints": js::num(e.centipoints), "event": e.event, "subject": e.subject, "policy_version": version, "at": at,
+            "agent": e.agent, "reverses": reverses,
+        });
+        if let Some(reason) = &reversal_reason {
+            data["reversal_reason"] = reason.as_str().into();
+        }
         append_audit(ctx, AuditInput {
             at: at.clone(), actor: actor.into(), op: "ledger.post", object: e.subject.clone(), new_state: Some(js::number_text(e.centipoints)), reason: Some(e.event.clone()),
-            request_id: request_id.into(),
-            data: json!({
-                "seq": seq, "person": e.person, "centipoints": js::num(e.centipoints), "event": e.event, "subject": e.subject, "policy_version": version, "at": at,
-                "agent": e.agent, "reverses": reverses,
-            }), ..Default::default()
+            request_id: request_id.into(), data, ..Default::default()
         })?;
         if person_row(ctx, e.person)?.is_some() {
             let t = refresh_tier(ctx, e.person, None, "system")?;
@@ -179,7 +220,10 @@ pub fn reverse_ledger(ctx: &Ctx, seq: i64, actor: &str, request_id: &str) -> Res
         return invalid("already-reversed");
     }
     // Subtracting gives 0 for 0, where negating gives -0.
-    let back = LedgerInput { person, centipoints: 0.0 - centipoints, event: REVERSAL_EVENT.into(), subject, agent: Value::Null };
+    let back = LedgerInput {
+        person, centipoints: 0.0 - centipoints, event: REVERSAL_EVENT.into(), subject, agent: Value::Null,
+        reversal_reason: Some(format!("Manual reversal requested by {actor}")),
+    };
     post_ledger(ctx, &back, actor, request_id, Some(seq))
 }
 
@@ -283,7 +327,7 @@ pub enum ControlActor<'a> {
 }
 
 /// `OPERATOR_ACTOR_RE`.
-fn is_operator(actor: &str) -> bool {
+pub fn is_operator(actor: &str) -> bool {
     static ACTOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^operator:[a-z0-9][a-z0-9-]{0,31}$").unwrap());
     ACTOR.is_match(actor)
 }
@@ -522,14 +566,28 @@ pub fn record_delivery(ctx: &Ctx, delivery: &str) -> Res {
     Ok(())
 }
 
-/// Verify the internal HMAC headers (ADR 0007/4002). Returns the delivery ID; `dedupe` also claims it. Every caller binds the
-/// request: pass `req` with the method and the raw path and query.
-pub fn verify_hmac(ctx: &Ctx, h: &HmacHeaders, body: &str, dedupe: bool, req: Option<RequestBinding>) -> Res<String> {
-    let delivery = verify_internal(&ctx.secrets.internal_hmac_key, h, body, ctx.now(), req).map_err(|reason| ApiError::new(Category::Unauthenticated, reason))?;
+/// Verify the internal HMAC headers against the configured tiered keys (ADR 0007/4002).
+/// Returns `(delivery_id, matched_tier)`; `dedupe` also claims the delivery ID.
+pub fn verify_hmac_tiered(ctx: &Ctx, h: &HmacHeaders, body: &str, dedupe: bool, req: Option<RequestBinding>) -> Res<(String, InternalTier)> {
+    let (delivery, tier) = verify_internal_tiered(
+        &ctx.secrets.internal_hmac_key,
+        ctx.secrets.internal_hmac_key_llm.as_deref(),
+        ctx.secrets.internal_hmac_key_mirror.as_deref(),
+        h,
+        body,
+        ctx.now(),
+        req,
+    ).map_err(|reason| ApiError::new(Category::Unauthenticated, reason))?;
     if dedupe {
         record_delivery(ctx, delivery)?;
     }
-    Ok(delivery.to_owned())
+    Ok((delivery.to_owned(), tier))
+}
+
+/// Verify the internal HMAC headers (ADR 0007/4002). Returns the delivery ID; `dedupe` also claims it. Every caller binds the
+/// request: pass `req` with the method and the raw path and query.
+pub fn verify_hmac(ctx: &Ctx, h: &HmacHeaders, body: &str, dedupe: bool, req: Option<RequestBinding>) -> Res<String> {
+    verify_hmac_tiered(ctx, h, body, dedupe, req).map(|(delivery, _)| delivery)
 }
 
 /// One webhook or Lambda event: POST /internal/events. Deliveries can arrive twice (the route claims the delivery ID) and out of
@@ -568,6 +626,7 @@ pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
         Some("ledger.post") => {
             let entry = LedgerInput {
                 person: int("person")?, centipoints: int("centipoints")? as f64, event: text("event"), subject: text("subject"), agent: ev.get("agent").cloned().unwrap_or_default(),
+                reversal_reason: ev.get("reversal_reason").and_then(Value::as_str).map(str::to_owned),
             };
             Ok(json!({ "seq": post_ledger(ctx, &entry, OUTCOME, request_id, None)? }))
         }
@@ -698,6 +757,11 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
 fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> Res<Value> {
     let now = ctx.now_iso();
     ctx.db.tx(|| {
+        // Mirror `pr_opened`'s monotonicity guard: a stale redelivered `pr.closed` must never regress a
+        // `merged` PR back to `closed`, mark its intake `withdrawn`, or release fulfilled leases/slots.
+        if !merged && ctx.db.get::<String>("SELECT state FROM prs WHERE pr = ?", [pr])?.as_deref() == Some("merged") {
+            return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
+        }
         let state = if merged { "merged" } else { "closed" };
         ctx.db.run("UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", params![state, now, pr])?;
         let intake = ctx.db.get::<(String, String)>("SELECT id, state FROM intake WHERE pr = ?", [pr])?;
@@ -732,7 +796,7 @@ fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> 
 
 fn review_result(ctx: &Ctx, ev: &Object, reviewer: i64, subject: &str, request_id: &str) -> Res<Value> {
     let authors = ev.get("authors").and_then(Value::as_array).cloned().unwrap_or_default();
-    // `INSERT OR IGNORE` drops a null author. Anything else that is no whole number is refused (see PORTING.md, differences kept).
+    // `INSERT OR IGNORE` drops a null author. Anything else that is no whole number is refused.
     let ids = authors.iter().filter(|a| !a.is_null()).map(|a| js::integer(Some(a))).collect::<Option<Vec<i64>>>();
     let ids = ids.ok_or_else(|| Error::Internal("event: authors are not person IDs".into()))?;
     let matched = ev.get("matched").and_then(Value::as_bool);
@@ -780,13 +844,26 @@ pub fn verify_lease(ctx: &Ctx, lease: Option<&str>, holder: Option<&str>, findin
     } else {
         "ok".into()
     };
-    let (subject, round) = ctx.db.get::<(Option<String>, Option<i64>)>("SELECT subject, subject_round FROM tasks WHERE id = ?", [&l.task])?.unwrap_or_default();
-    Ok(json!({
+    let (mut subject, round, targets) = ctx.db
+        .get::<(Option<String>, Option<i64>, String)>("SELECT subject, subject_round, targets FROM tasks WHERE id = ?", [&l.task])?
+        .unwrap_or((None, None, "[]".into()));
+    let task_targets = crate::util::strings(Some(&crate::util::parse_json(Some(&targets))));
+    if subject.is_none() && matches!(l.kind.as_str(), "reproduce" | "finding-review" | "object-review" | "statement-check") {
+        subject = task_targets
+            .iter()
+            .find(|t| ["FND-", "PRF-", "TVS-", "ADP-", "EXP-"].iter().any(|p| t.starts_with(p)))
+            .cloned();
+    }
+    let mut reply = json!({
         "lease": l.id, "valid": reason == "ok", "reason": reason, "state": l.state, "in_grace": grace, "holder": l.holder, "holder_tier": person.map_or("T0".into(), |p| p.0),
         "kind": l.kind, "task": l.task, "reserved_ids": reserved,
         // Issue 1166: the gate checks that each new record's ID was reserved to this lease or its holder.
         "holder_reserved_ids": ids_held_by(ctx, l.holder)?, "subject": subject, "subject_round": round,
-    }))
+    });
+    if !task_targets.is_empty() {
+        reply["task_targets"] = json!(task_targets);
+    }
+    Ok(reply)
 }
 
 fn ids_held_by(ctx: &Ctx, person: i64) -> Res<Vec<String>> {
