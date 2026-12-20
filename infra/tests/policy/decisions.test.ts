@@ -309,16 +309,16 @@ describe("Lambdas (shared contract)", () => {
     expect(b).not.toMatch(/\n\s+pulls\s+= \{/);
     expect(b).not.toMatch(/\n\s+backup\s+= \{/);
     for (const e of ["BROKER_SCOPE", "BROKER_APP", "KMS_KEY_ID", "GITHUB_APP_ID", "GITHUB_INSTALLATION_ID", "CONTENT_REPO"]) expect(b).toContain(e);
-    expect(b).toMatch(/dispatcher\s+= \{[^\n]*permissions = \{ contents = "read" \}/);
+    expect(b).toMatch(/dispatcher\s+= \{[^\n]*permissions = \{ contents = "read", pull_requests = "read" \}/);
     expect(b).toMatch(/reconciler\s+= \{[^\n]*mode = "reconciler"/);
     expect(b).not.toMatch(/hook-deliveries"/);
     expect(b).toMatch(/webhost\s+= \{ enabled = var\.enable_prelaunch_brokers/);
     expect(b).toMatch(/deployer\s+= \{ enabled = var\.enable_prelaunch_brokers/);
     expect(variableDefault("envs/prod/variables.tf", "enable_prelaunch_brokers")).toBe("true");
   });
-  it("broker-reporter: always on, bot App, fixed scope {issues: write} only, invoked only by the API host role", () => {
+  it("broker-reporter: always on, bot App, action-scoped reporter mode (no raw token), invoked only by the API host role", () => {
     const b = code("modules/github-app-broker/main.tf");
-    expect(b).toMatch(/\n\s+reporter\s+= \{ enabled = true, app = "bot", caller = var\.callers\.reporter, mode = "installation-token", permissions = \{ issues = "write" \} \}/);
+    expect(b).toMatch(/\n\s+reporter\s+= \{ enabled = true, app = "bot", caller = var\.callers\.reporter, mode = "reporter", permissions = \{\} \}/);
     expect(code("envs/prod/main.tf")).toMatch(/\n\s+reporter\s+= module\.web_host\.role_arn\n/);
     expect(code("envs/prod/main.tf")).toMatch(/api_extra_domains = \["lambda\.\$\{var\.region\}\.amazonaws\.com"\]/);
     const w = code("modules/web-host/main.tf");
@@ -489,4 +489,38 @@ describe("first-boot apt is bounded and skips unneeded indexes without touching 
       expect(t).not.toMatch(/AllowUnauthenticated|Check-Valid-Until|Pin-Priority|package_upgrade: true/);
     });
   }
+});
+
+describe("SQS visibility timeouts, dispatcher ESM batch failures, orchestrator DLQ/kill-switch, and observability queue wiring (#61421, #61531, #61669)", () => {
+  it("discussions, mirror feedback, and mirror sync SQS queues enforce 6x Lambda timeout margins", () => {
+    expect(block("modules/github-app-broker/main.tf", "aws_sqs_queue", "discussions")).toMatch(/visibility_timeout_seconds\s*=\s*3600\b/);
+    expect(block("modules/mirror-bridge/main.tf", "aws_sqs_queue", "feedback")).toMatch(/visibility_timeout_seconds\s*=\s*360\b/);
+    expect(block("modules/mirror-bridge/main.tf", "aws_sqs_queue", "sync")).toMatch(/visibility_timeout_seconds\s*=\s*5400\b/);
+  });
+
+  it("dispatcher ESM reports batch item failures", () => {
+    expect(block("modules/runner-fleet/main.tf", "aws_lambda_event_source_mapping", "dispatcher")).toMatch(/function_response_types\s*=\s*\["ReportBatchItemFailures"\]/);
+  });
+
+  it("orchestrator omits dead SSM policy/env vars, has an events DLQ, and exposes an in-place root kill switch", () => {
+    const orch = code("modules/orchestrator/main.tf");
+    expect(orch).not.toMatch(/aws_ssm_parameter|ssm:GetParameter|EXECUTOR_POLICY_PARAM|EVENT_DEBOUNCE_MINUTES|MAX_EVENT_PASSES_PER_DAY|MAX_TOTAL_PASSES_PER_DAY|\bPAUSED\s*=/);
+    expect(block("modules/orchestrator/main.tf", "aws_sqs_queue", "events_dlq")).toMatch(/message_retention_seconds\s*=\s*1209600/);
+    expect(block("modules/orchestrator/main.tf", "aws_sqs_queue", "events")).toMatch(/deadLetterTargetArn\s*=\s*aws_sqs_queue\.events_dlq\.arn/);
+    expect(variableDefault("envs/prod/variables.tf", "orchestrator_schedule_enabled")).toBe("true");
+    expect(code("envs/prod/main.tf")).toMatch(/schedule_enabled\s*=\s*var\.orchestrator_schedule_enabled/);
+    expect(read(join(INFRA, "docs/runbooks/kill-switches.md"))).toContain("orchestrator_schedule_enabled = false");
+  });
+
+  it("envs/prod wires all SQS queues (runner_fleet, merge_train, orchestrator, mirror_bridge) and DLQs into observability", () => {
+    const prod = code("envs/prod/main.tf");
+    expect(prod).not.toMatch(/\bpulls\s*=\s*module\.web_host\.role_arn/);
+    expect(prod).toContain("flatten(module.mirror_bridge[*].all_function_names)");
+    for (const mod of ["runner_fleet", "merge_train", "orchestrator", "mirror_bridge"]) {
+      expect(prod, mod).toContain(`flatten(module.${mod}[*].queue_names)`);
+    }
+    for (const mod of ["orchestrator", "mirror_bridge"]) {
+      expect(prod, `${mod} dlq`).toContain(`flatten(module.${mod}[*].dlq_names)`);
+    }
+  });
 });
