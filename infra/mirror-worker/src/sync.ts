@@ -13,10 +13,14 @@
  * 5. Report every publication to the private Task API via HMAC-v2 `POST /internal/events` (`type: "mirror.published"`),
  *    and emit a complete per-mirror / per-finding tracking ledger for DynamoDB persistence and 6-hour status reporting.
  */
+import { randomUUID } from "node:crypto";
 import { signInternal } from "../../../checker/src/internal-hmac.ts";
 import {
   MIRROR_LABELS,
+  extractMirrorFindingIds,
+  isManagedTaxonomyLabel,
   lintMirrorText,
+  mirrorLabelsForFinding,
   renderMirrorFindingPost,
   renderMirrorWelcomeIssue,
   type MirrorFindingInput,
@@ -34,6 +38,8 @@ export interface SyncTargetPin {
 export interface AcceptedFindingForMirror {
   findingId: string;
   pinKey: string;
+  /** Optional explicit mirror key binding (when pre-scoped by `findingBelongsToMirror`). */
+  mirrorKey?: string;
   title: string;
   severity: string;
   findingType: string;
@@ -47,6 +53,12 @@ export interface AcceptedFindingForMirror {
   fixBranch?: string;
   reproBranch?: string;
   misalignment?: boolean;
+  /** Live derived state (e.g. "accepted", "escalated-review", "maintainer-decision", "in-review"). */
+  reviewState?: string;
+  /** True when shared ahead of final acceptance/prover verification and tagged `review-needed`. */
+  reviewNeeded?: boolean;
+  /** Plain-English explanation of why the finding is still awaiting review/confirmation. */
+  reviewNeededReason?: string;
 }
 
 export interface ExistingMirrorIssue {
@@ -56,7 +68,55 @@ export interface ExistingMirrorIssue {
   state?: "open" | "closed";
   title?: string;
   body?: string;
+  labels?: string[];
   closedByBot?: boolean;
+  /** All constituent `FND-*` IDs declared on this mirror issue/PR. */
+  findingIds?: string[];
+  /** True when this issue/PR is a curated proposal (Decision Issue or curated Draft PR). */
+  curated?: boolean;
+  /** Optional proposal slug parsed from `<!-- shrincs-proposal-slug: ... -->`. */
+  proposalSlug?: string;
+}
+
+const PROPOSAL_SLUG_RE = /<!--\s*shrincs-proposal-slug:\s*([^\s>]+)\s*-->/i;
+
+/** Extract the curated proposal slug from `<!-- shrincs-proposal-slug: ... -->`, if present. */
+export function extractMirrorProposalSlug(body: string | null | undefined): string | null {
+  if (!body) return null;
+  const m = PROPOSAL_SLUG_RE.exec(body);
+  return m?.[1]?.trim() || null;
+}
+
+/** Return all deduplicated `FND-*` IDs associated with an existing mirror issue/PR. */
+export function constituentFindingIds(
+  issue: Pick<ExistingMirrorIssue, "body" | "findingIds">,
+  fallbackFindingId: string,
+): string[] {
+  if (issue.findingIds && issue.findingIds.length > 0) {
+    return [...new Set(issue.findingIds.map((id) => id.trim().toUpperCase()).filter(Boolean))];
+  }
+  if (issue.body) {
+    const extracted = extractMirrorFindingIds(issue.body);
+    if (extracted.length > 0) return extracted;
+  }
+  return [fallbackFindingId.trim().toUpperCase()];
+}
+
+/**
+ * Return true if an existing mirror issue/PR belongs to the curated proposal pipeline
+ * (`<!-- shrincs-proposal-slug: ... -->`, `type: design-decision` label, or >1 constituent `FND-*` IDs)
+ * and must never be overwritten by single-finding auto-reconciliation.
+ */
+export function isCuratedMirrorIssue(
+  issue: Pick<ExistingMirrorIssue, "body" | "labels" | "findingIds" | "curated" | "proposalSlug">,
+): boolean {
+  if (issue.curated) return true;
+  if (issue.proposalSlug) return true;
+  if (extractMirrorProposalSlug(issue.body)) return true;
+  if (issue.labels?.some((l) => l.trim().toLowerCase() === "type: design-decision")) return true;
+  const ids = issue.findingIds ?? (issue.body ? extractMirrorFindingIds(issue.body) : []);
+  if (ids.length > 1) return true;
+  return false;
 }
 
 export interface MirrorGitHubAdapter {
@@ -70,17 +130,18 @@ export interface MirrorGitHubAdapter {
   ensureLabels: (mirrorRepo: string, labels: readonly MirrorLabelSpec[]) => Promise<void>;
   ensureWelcomeIssue: (mirrorRepo: string, title: string, body: string) => Promise<{ number: number; created: boolean }>;
   listPublishedFindingIds: (mirrorRepo: string) => Promise<Map<string, ExistingMirrorIssue>>;
-  openIssue: (mirrorRepo: string, title: string, body: string) => Promise<{ number: number; url: string }>;
+  openIssue: (mirrorRepo: string, title: string, body: string, labels?: readonly string[]) => Promise<{ number: number; url: string }>;
   openPullRequest: (opts: {
     mirrorRepo: string;
     title: string;
     body: string;
     headBranch: string;
     draft: boolean;
+    labels?: readonly string[];
   }) => Promise<{ number: number; url: string }>;
-  updateIssue?: (mirrorRepo: string, number: number, title: string, body: string) => Promise<void>;
+  updateIssue?: (mirrorRepo: string, number: number, title: string, body: string, labels?: readonly string[]) => Promise<void>;
   closeIssue?: (mirrorRepo: string, number: number, comment: string) => Promise<void>;
-  reopenIssue?: (mirrorRepo: string, number: number, title: string, body: string, comment: string) => Promise<void>;
+  reopenIssue?: (mirrorRepo: string, number: number, title: string, body: string, comment: string, labels?: readonly string[]) => Promise<void>;
 }
 
 export interface MirrorSyncOptions {
@@ -158,7 +219,7 @@ export interface MirrorSyncSummary {
   reconciledClosed: Array<{ findingId: string; mirrorRepo: string; number: number; url: string }>;
   reconciledReopened: Array<{ findingId: string; mirrorRepo: string; number: number; url: string }>;
   reconciledUpdated: Array<{ findingId: string; mirrorRepo: string; number: number; url: string }>;
-  pending: Array<{ findingId: string; mirrorRepo: string; reason: "budget" | "rate-limit" }>;
+  pending: Array<{ findingId: string; mirrorRepo: string; reason: "budget" | "rate-limit" | "curated-triage" }>;
   skippedExisting: number;
   blockedByLint: Array<{ findingId: string; rules: string[] }>;
   rateLimited: boolean;
@@ -173,12 +234,24 @@ export function isRateLimitError(err: unknown): boolean {
 
 const HOLD_CLOSE_MARKER = "<!-- shrincs-mirror-action: closed-pending-review -->";
 
-function renderHoldCloseComment(findingId: string, siteOrigin: string): string {
+function renderHoldCloseComment(findingIds: string | readonly string[], siteOrigin: string): string {
   const origin = siteOrigin.replace(/\/$/, "");
+  const ids = typeof findingIds === "string" ? [findingIds] : [...new Set(findingIds)];
+  if (ids.length <= 1) {
+    const findingId = ids[0] ?? "FND-000000";
+    return [
+      `Closing this mirror issue for \`${findingId}\`: it is currently out of scope for this repository's mirror (for example, targeting another implementation or held pending review on [shrincs.review](${origin}/findings/${findingId}/)).`,
+      "",
+      "Open issues on this mirror are kept strictly limited to confirmed findings directly affecting this repository. If this finding is confirmed in scope for this repository, it will reopen automatically.",
+      "",
+      HOLD_CLOSE_MARKER,
+    ].join("\n");
+  }
+  const links = ids.map((id) => `[\`${id}\`](${origin}/findings/${id}/)`).join(", ");
   return [
-    `This finding (\`${findingId}\`) is currently held pending additional review on [shrincs.review](${origin}/findings/${findingId}/) and is no longer listed as confirmed.`,
+    `Closing this mirror issue for ${links}: none of its grouped findings are currently eligible for this repository's mirror.`,
     "",
-    "Closing this mirror issue for now so the open issue list reflects only confirmed findings. If review re-confirms this finding, this issue will automatically reopen.",
+    "Open issues on this mirror are kept strictly limited to confirmed findings directly affecting this repository.",
     "",
     HOLD_CLOSE_MARKER,
   ].join("\n");
@@ -210,14 +283,39 @@ async function notifyApiPublished(
   const body = JSON.stringify(payload);
   const path = "/internal/events";
   const ts = String(Math.floor((deps.now ?? (() => new Date()))().getTime() / 1000));
-  const delivery = `mirror-pub-${entry.finding_id}-${entry.mirror_key}-${entry.github_number}-${payload.state}`;
+  const delivery = `mirror-pub-${entry.finding_id}-${entry.mirror_key}-${entry.github_number}-${payload.state}-${ts}-${randomUUID().slice(0, 8)}`;
   const headers = signInternal(opts.internalHmacSecret, ts, delivery, body, { method: "POST", pathWithQuery: path });
   const res = await deps.fetch(`${opts.apiBase.replace(/\/$/, "")}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body,
   });
+  if (res.status === 409) {
+    // The Task API claims the deterministic delivery ID once and replies 409 `duplicate-delivery` on replay.
+    // That is the idempotent success outcome, so mirror sync continues reconciling instead of aborting the mirror.
+    const errBody = await res.json().catch(() => null) as { reason?: unknown; error?: unknown } | null;
+    if (errBody?.reason === "duplicate-delivery" || errBody?.error === "duplicate-delivery") return;
+  }
   if (!res.ok) throw new Error(`mirror-worker: POST ${path} failed (${res.status})`);
+}
+
+async function notifyApiPublishedBestEffort(
+  opts: MirrorSyncOptions,
+  deps: MirrorSyncDeps,
+  summary: MirrorSyncSummary,
+  mirror: MirrorEntryConfig,
+  entry: Parameters<typeof notifyApiPublished>[2],
+): Promise<void> {
+  try {
+    await notifyApiPublished(opts, deps, entry);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    summary.errors.push({
+      mirrorKey: mirror.key,
+      mirrorRepo: mirror.mirror_repo,
+      message: `notifyApiPublished(${entry.finding_id}): ${message}`,
+    });
+  }
 }
 
 function mirrorKindFor(f: AcceptedFindingForMirror, cfg: MirrorsConfig): { kind: "issue" | "draft-pr" | "fix-pr"; branch: string | null } | null {
@@ -261,7 +359,11 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
     const mirrorKeys = new Set(pinKeys);
     const seenInMirror = new Set<string>();
     const matching = opts.acceptedFindings.filter((f) => {
-      if (!mirrorKeys.has(f.pinKey)) return false;
+      if (f.mirrorKey !== undefined) {
+        if (f.mirrorKey !== mirror.key) return false;
+      } else if (!mirrorKeys.has(f.pinKey)) {
+        return false;
+      }
       if (seenInMirror.has(f.findingId)) return false;
       seenInMirror.add(f.findingId);
       return true;
@@ -323,10 +425,27 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
 
       const existing = await deps.github.listPublishedFindingIds(mirror.mirror_repo);
 
+      // Aggregate all constituent finding IDs per GitHub issue/PR number so multi-finding curated
+      // Decision Issues and Draft PRs are never prematurely closed or overwritten by single-finding sync.
+      const findingIdsByNumber = new Map<number, Set<string>>();
+      for (const [fid, ex] of existing) {
+        let set = findingIdsByNumber.get(ex.number);
+        if (!set) {
+          set = new Set<string>();
+          findingIdsByNumber.set(ex.number, set);
+        }
+        set.add(fid);
+        for (const id of constituentFindingIds(ex, fid)) set.add(id);
+      }
+
       // Step A: Reconcile existing open issues whose finding is no longer `accepted`.
       if (opts.reconcile) {
+        const closedNumbers = new Set<number>();
         for (const [findingId, ex] of existing) {
           if (matchingById.has(findingId)) continue;
+          const allIds = [...(findingIdsByNumber.get(ex.number) ?? new Set([findingId]))];
+          // For multi-finding curated issues/PRs, only close when ALL constituent findings are no longer eligible.
+          if (allIds.some((id) => matchingById.has(id))) continue;
           if (ex.state === "closed") {
             report.findingRecords.push({
               findingId,
@@ -341,13 +460,18 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
             continue;
           }
           if (ex.kind !== "issue" || !deps.github.closeIssue) continue;
-          const comment = renderHoldCloseComment(findingId, opts.siteOrigin);
+          if (ex.labels?.includes("review-needed")) continue;
+          const comment = renderHoldCloseComment(allIds, opts.siteOrigin);
           const commentLint = lintMirrorText(comment);
           if (commentLint.length > 0) continue;
+          const alreadyClosedInCycle = closedNumbers.has(ex.number);
           if (!opts.dryRun) {
             try {
-              await deps.github.closeIssue(mirror.mirror_repo, ex.number, comment);
-              await notifyApiPublished(opts, deps, {
+              if (!alreadyClosedInCycle) {
+                await deps.github.closeIssue(mirror.mirror_repo, ex.number, comment);
+                closedNumbers.add(ex.number);
+              }
+              await notifyApiPublishedBestEffort(opts, deps, summary, mirror, {
                 finding_id: findingId,
                 mirror_key: mirror.key,
                 mirror_repo: mirror.mirror_repo,
@@ -358,7 +482,7 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
                 pinned_commit: synced.syncedCommit,
                 state: "closed",
               });
-              if (writeDelayMs > 0) await sleep(writeDelayMs);
+              if (!alreadyClosedInCycle && writeDelayMs > 0) await sleep(writeDelayMs);
             } catch (err) {
               if (isRateLimitError(err)) {
                 report.rateLimited = true;
@@ -367,6 +491,8 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
               }
               throw err;
             }
+          } else if (!alreadyClosedInCycle) {
+            closedNumbers.add(ex.number);
           }
           summary.reconciledClosed.push({ findingId, mirrorRepo: mirror.mirror_repo, number: ex.number, url: ex.url });
           report.reconciledClosedCount++;
@@ -409,15 +535,31 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
           branch: target.branch ?? undefined,
         };
         const rendered = renderMirrorFindingPost(postInput);
+        const desiredTaxonomyLabels = mirrorLabelsForFinding({
+          severity: f.severity,
+          findingType: f.findingType,
+          kind: target.kind,
+        });
 
         const ex = existing.get(f.findingId);
         if (ex) {
           summary.skippedExisting++;
 
-          // Reconcile drifted severity/body or bot-closed issue that returned to `accepted`.
-          if (opts.reconcile && ex.kind === "issue" && !report.rateLimited) {
-            const lintIssues = lintMirrorText(`${rendered.title}\n${rendered.body}`);
+          const exFindingIds = findingIdsByNumber.get(ex.number);
+          const isCurated =
+            isCuratedMirrorIssue(ex) || (exFindingIds !== undefined && exFindingIds.size > 1);
+
+          // Reconcile drifted severity/body, missing color labels, or bot-closed issue that returned to `accepted`.
+          // Never overwrite curated Decision Issues or curated Draft PRs with single-finding bodies/labels.
+          if (opts.reconcile && ex.kind === "issue" && !isCurated && !report.rateLimited) {
+            const lintIssues = [...lintMirrorText(rendered.title), ...lintMirrorText(rendered.body)];
             if (lintIssues.length === 0) {
+              const preservedLabels = (ex.labels ?? []).filter((l) => !isManagedTaxonomyLabel(l));
+              const mergedLabels = [...new Set([...preservedLabels, ...desiredTaxonomyLabels])];
+              const existingLabelsNorm = [...new Set((ex.labels ?? []).map((l) => l.toLowerCase()))].sort().join(",");
+              const mergedLabelsNorm = [...new Set(mergedLabels.map((l) => l.toLowerCase()))].sort().join(",");
+              const labelsDrifted = ex.labels !== undefined && existingLabelsNorm !== mergedLabelsNorm;
+
               if (ex.state === "closed" && ex.closedByBot && deps.github.reopenIssue) {
                 if (!opts.dryRun) {
                   try {
@@ -427,8 +569,9 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
                       rendered.title,
                       rendered.body,
                       renderReopenComment(f.findingId, opts.siteOrigin),
+                      mergedLabels,
                     );
-                    await notifyApiPublished(opts, deps, {
+                    await notifyApiPublishedBestEffort(opts, deps, summary, mirror, {
                       finding_id: f.findingId,
                       mirror_key: mirror.key,
                       mirror_repo: mirror.mirror_repo,
@@ -470,12 +613,19 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
               } else if (
                 ex.state !== "closed" &&
                 deps.github.updateIssue &&
-                ((ex.body !== undefined && ex.body.trim() !== rendered.body.trim()) ||
+                (labelsDrifted ||
+                  (ex.body !== undefined && ex.body.trim() !== rendered.body.trim()) ||
                   (ex.title !== undefined && ex.title.trim() !== rendered.title.trim()))
               ) {
                 if (!opts.dryRun) {
                   try {
-                    await deps.github.updateIssue(mirror.mirror_repo, ex.number, rendered.title, rendered.body);
+                    await deps.github.updateIssue(
+                      mirror.mirror_repo,
+                      ex.number,
+                      rendered.title,
+                      rendered.body,
+                      ex.labels !== undefined ? mergedLabels : undefined,
+                    );
                     if (writeDelayMs > 0) await sleep(writeDelayMs);
                   } catch (err) {
                     if (isRateLimitError(err)) {
@@ -510,7 +660,7 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
           continue;
         }
 
-        const lintIssues = lintMirrorText(`${rendered.title}\n${rendered.body}`);
+        const lintIssues = [...lintMirrorText(rendered.title), ...lintMirrorText(rendered.body)];
         if (lintIssues.length > 0) {
           const rules = [...new Set(lintIssues.map((i) => i.rule))];
           summary.blockedByLint.push({ findingId: f.findingId, rules });
@@ -529,7 +679,24 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
           continue;
         }
 
-        // Respect per-run / per-mirror creation budgets or active rate limiting.
+        // Respect curated publish mode (wait for consolidated Draft PR / grouped Decision Issue) & creation budgets.
+        const publishMode = mirror.publish_mode ?? opts.config.defaults.publish_mode ?? "issues";
+        if (publishMode === "curated" && target.kind === "issue") {
+          summary.pending.push({ findingId: f.findingId, mirrorRepo: mirror.mirror_repo, reason: "curated-triage" });
+          report.pendingCount++;
+          report.pendingIds.push(f.findingId);
+          report.findingRecords.push({
+            findingId: f.findingId,
+            mirrorKey: mirror.key,
+            mirrorRepo: mirror.mirror_repo,
+            pinKey: f.pinKey,
+            status: "pending",
+            severity: f.severity,
+            misalignment: f.misalignment,
+          });
+          continue;
+        }
+
         const overMirrorBudget = opts.maxNewPerMirror !== undefined && newCreatedInMirror >= opts.maxNewPerMirror;
         const overRunBudget = opts.maxNewPerRun !== undefined && newCreatedTotal >= opts.maxNewPerRun;
         if (report.rateLimited || summary.rateLimited || overMirrorBudget || overRunBudget) {
@@ -579,16 +746,17 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
         try {
           const created =
             target.kind === "issue"
-              ? await deps.github.openIssue(mirror.mirror_repo, rendered.title, rendered.body)
+              ? await deps.github.openIssue(mirror.mirror_repo, rendered.title, rendered.body, desiredTaxonomyLabels)
               : await deps.github.openPullRequest({
                   mirrorRepo: mirror.mirror_repo,
                   title: rendered.title,
                   body: rendered.body,
                   headBranch: target.branch!,
                   draft: target.kind === "draft-pr",
+                  labels: desiredTaxonomyLabels,
                 });
 
-          await notifyApiPublished(opts, deps, {
+          await notifyApiPublishedBestEffort(opts, deps, summary, mirror, {
             finding_id: f.findingId,
             mirror_key: mirror.key,
             mirror_repo: mirror.mirror_repo,
@@ -649,8 +817,14 @@ export async function runMirrorSyncCycle(opts: MirrorSyncOptions, deps: MirrorSy
       if (!opts.continueOnMirrorError) throw err;
       const message = err instanceof Error ? err.message : String(err);
       report.error = message;
-      report.pendingCount = matching.length;
-      report.pendingIds = matching.map((f) => f.findingId);
+      // Only mark unhandled findings as pending; never clobber findings already synced or blocked in this cycle.
+      const handled = new Set(report.findingRecords.map((r) => r.findingId));
+      const existingPending = new Set(report.pendingIds);
+      for (const f of matching) {
+        if (handled.has(f.findingId) || existingPending.has(f.findingId)) continue;
+        report.pendingIds.push(f.findingId);
+        report.pendingCount++;
+      }
       summary.errors.push({ mirrorKey: mirror.key, mirrorRepo: mirror.mirror_repo, message });
     }
 
