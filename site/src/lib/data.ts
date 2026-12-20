@@ -4,7 +4,7 @@ import { GITHUB_LOGIN_RE, profileKeys } from "./profile-urls.ts";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, supersessions,
+  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, reviewRecordedAtFromSnapshot, supersessions,
   type ApiSnapshot, type DecisionFrontMatter, type DerivedLead, type CommonFrontMatter, type DeriveContext, type DerivedGraveyardEntry, type FindingBundle,
   type FindingOutcome, type FindingState, type Link, type MisalignmentOrigin, type MissionTier, type NodeStatus, type PinRef, type PointsPolicy, type Policy, type RecordFile, type RepoContent,
   type ReviewFrontMatter, type ReviewerInfo, type Severity, type SnapshotDesignation, type SnapshotExecutionAttestation, type SnapshotImplementerEntry, type SnapshotIntake, type SnapshotPerson, type SnapshotQuestion, type SnapshotTaskLive, type Stratum, type TaskFrontMatter,
@@ -25,6 +25,7 @@ import {
   deriveProofStatus,
   type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
 } from "./proof-status.ts";
+import { classifyOutcomeMatch, classifyReviewMatch, type MatchResult } from "./review-match.ts";
 export { TRACKS } from "./leaderboard-telemetry.ts";
 export {
   VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type TrackKey, type WorkSplit,
@@ -207,11 +208,14 @@ for (const l of snapshot.leases ?? []) {
   }
 }
 
+// Validated once at load; undefined only when the field is absent (an older snapshot keeps the lease issue-time fallback).
+const snapshotReviewRecordedAt = reviewRecordedAtFromSnapshot(snapshot);
+
 export const deriveCtx: DeriveContext = {
   policy,
   people: reviewerInfo,
   now: NOW,
-  // Same lookup as the API (api/src/autoreview.ts designationLookup), so site states match the API's.
+  // Same lookup as the API (rust-api/src/autoreview.rs designation_lookup), so site states match the API's.
   designation: (id) => {
     const d = designations.get(id);
     if (!d) return undefined;
@@ -230,8 +234,8 @@ export const deriveCtx: DeriveContext = {
       unverified_execution: hasUnverifiedExecutionCaveat(d.reasoning),
     };
   },
-  reviewRecordedAt: (reviewId) => reviewLeaseIssuedAt.get(reviewId),
-  // Two-stage review, as in the API (api/src/tasks.ts deriveCtx): once automatic review runs, the reviews filed before
+  reviewRecordedAt: (reviewId) => snapshotReviewRecordedAt ? snapshotReviewRecordedAt(reviewId) : reviewLeaseIssuedAt.get(reviewId),
+  // Two-stage review, as in the API (rust-api/src/tasks.rs derive_ctx): once automatic review runs, the reviews filed before
   // a designation are its input and do not decide the finding on their own. Uses the snapshot's explicit flag when
   // present and falls back to whether the snapshot carries any designation for older snapshots without it.
   requireFinalAutoReview: requireFinalAutoReviewFromSnapshot(snapshot),
@@ -568,7 +572,7 @@ export const FIX_STEPS = [
 ] as const;
 export type FixStatus = (typeof FIX_STEPS)[number]["key"];
 
-/** Fix status beside (never instead of) the review outcome. Same rule as fixStatus in api/src/implementers.ts. */
+/** Fix status beside (never instead of) the review outcome. Same rule as fix_status in rust-api/src/implementers.rs. */
 export function fixStatus(entries: SnapshotImplementerEntry[]): FixStatus {
   if (entries.some((e) => e.kind === "verified-fixed")) return "verified-fixed";
   if (entries.some((e) => e.kind === "addressed")) return "addressed-upstream";
@@ -1044,9 +1048,11 @@ export function missionBoardOfSubject(subject: string): MissionBoardKey | null {
 }
 
 /** Reversal and reconcile-adjust entries carry the track of the entry they reverse. */
-const ledgerBySeq = new Map(snapshot.ledger.map((e) => [e.seq, e]));
+// Keep the raw snapshot intact, but derive all rankings from the same as-of ledger.
+const rankingLedger = snapshot.ledger.filter((entry) => Date.parse(entry.at) <= NOW.getTime());
+const ledgerBySeq = new Map(rankingLedger.map((e) => [e.seq, e]));
 const ledgerByPerson = new Map<number, typeof snapshot.ledger>();
-for (const e of snapshot.ledger) {
+for (const e of rankingLedger) {
   let list = ledgerByPerson.get(e.person);
   if (!list) {
     list = [];
@@ -1090,7 +1096,7 @@ function noteAgent(id: number, a: { tool?: string; model?: string } | null | und
   declaredAgents.set(id, s);
 }
 for (const n of nodeIndex.values()) for (const a of n.authors) noteAgent(a, n.agent);
-for (const e of snapshot.ledger) noteAgent(e.person, e.agent);
+for (const e of rankingLedger) noteAgent(e.person, e.agent);
 // Only active leases add a claim-time declaration. Records and ledger entries retain credit for completed work.
 for (const l of snapshot.leases) {
   if (l.state === "active") noteAgent(l.holder, l.agent_declared);
@@ -1106,7 +1112,7 @@ export function leaderboard(board: TrackKey | MissionBoardKey | "overall", windo
   const nowMs = NOW.getTime();
   const rows = new Map<number, BoardRow>();
   const byMission = isMissionBoard(board);
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isInRollingWindow(Date.parse(e.at), nowMs, days)) continue;
     if (board !== "overall") {
       if (byMission) {
@@ -1125,7 +1131,7 @@ export function leaderboard(board: TrackKey | MissionBoardKey | "overall", windo
 }
 
 const pointsByPerson = new Map<number, number>();
-for (const e of snapshot.ledger) pointsByPerson.set(e.person, (pointsByPerson.get(e.person) ?? 0) + e.centipoints);
+for (const e of rankingLedger) pointsByPerson.set(e.person, (pointsByPerson.get(e.person) ?? 0) + e.centipoints);
 export function pointsOf(id: number): number {
   return pointsByPerson.get(id) ?? 0;
 }
@@ -1239,7 +1245,7 @@ export function risingBoard(window: WindowKey): RisingRow[] {
 
   const priorTotals = new Map<number, number>();
   const windowSplits = new Map<number, WorkSplit>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isRanked(e.person)) continue;
     const at = Date.parse(e.at);
     if (at < since) {
@@ -1303,7 +1309,7 @@ export function velocityBoard(window: WindowKey): RisingRow[] {
   const currentOverall = leaderboard("overall", "all");
   const currentRankById = new Map(currentOverall.map((r, i) => [r.id, i + 1]));
   const activeInWindow = new Set<number>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (isRanked(e.person) && Date.parse(e.at) >= since) activeInWindow.add(e.person);
   }
 
@@ -1343,12 +1349,10 @@ export function velocityBoard(window: WindowKey): RisingRow[] {
 
 // ---------------------------------------------------------------- review match results
 
-const SUPPORT = new Set(["valid", "valid-narrower"]);
-const REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope", "trivial"]);
-export type MatchResult = "matched" | "mismatched" | "pending" | "not-counted";
+export { classifyOutcomeMatch, classifyReviewMatch, reviewMatchLabel, type MatchResult, type ReviewMatchOutcome, type ReviewPenaltyPolicy } from "./review-match.ts";
 
 const findingById = new Map(repo.findings.map((x) => [x.finding.data.id, x]));
-/** Whether a review matched its finding's final outcome (§3.7.1 matched_final), from the checker's counted flags. */
+/** Whether a review matched its finding's final outcome (§3.7.1 matched_final) or is penalty-exempt under checker/src/points.ts. */
 export function reviewMatch(findingId: string, reviewId: string): MatchResult {
   const o = outcomes.get(findingId);
   if (!o) return "pending";
@@ -1357,11 +1361,19 @@ export function reviewMatch(findingId: string, reviewId: string): MatchResult {
   const b = findingById.get(findingId);
   const rev = b?.reviews.find((r) => r.data.id === reviewId);
   if (!rev) return "pending";
-  const v = rev.data.verdict;
-  if (o.state === "accepted") return SUPPORT.has(v) ? "matched" : "mismatched";
-  if (o.state === "refuted") return REFUTE.has(v) ? "matched" : "mismatched";
-  if (o.state === "duplicate") return v === "duplicate-of" && rev.data.duplicate_of === o.duplicate_of ? "matched" : "mismatched";
-  return "pending";
+  return classifyReviewMatch(o, rev.data.verdict, rev.data.duplicate_of, policy.points);
+}
+
+/** Outcome match for reviewer match-rate statistics, aligned with rust-api review_history/mark_matched. */
+export function reviewOutcomeMatch(findingId: string, reviewId: string): "matched" | "mismatched" | "pending" {
+  const o = outcomes.get(findingId);
+  if (!o) return "pending";
+  const cr = o.reviews.find((r) => r.id === reviewId);
+  if (cr && !cr.counted) return "pending";
+  const b = findingById.get(findingId);
+  const rev = b?.reviews.find((r) => r.data.id === reviewId);
+  if (!rev) return "pending";
+  return classifyOutcomeMatch(o, rev.data.verdict, rev.data.duplicate_of);
 }
 
 export interface ReviewerRow {
@@ -1379,8 +1391,8 @@ export function reviewerBoard(window: WindowKey): ReviewerRow[] {
   for (const b of repo.findings) {
     for (const r of b.reviews) {
       if (Date.parse(String(r.data.created)) < since) continue;
-      const m = reviewMatch(b.finding.data.id, r.data.id);
-      if (m !== "matched" && m !== "mismatched") continue;
+      const m = reviewOutcomeMatch(b.finding.data.id, r.data.id);
+      if (m === "pending") continue;
       const reviewer = r.data.authors?.[0];
       if (typeof reviewer !== "number" || !isRanked(reviewer)) continue;
       const row = rows.get(reviewer) ?? { id: reviewer, matched: 0, decided: 0, rate: 0, agents: agentsOf(reviewer) };
@@ -1570,7 +1582,7 @@ export interface PrizeStandingRow {
 
 export function prizeStandings(startMs: number, endMs: number): PrizeStandingRow[] {
   const byPerson = new Map<number, { entries: number; split: WorkSplit }>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isRanked(e.person)) continue;
     const at = Date.parse(e.at);
     if (!Number.isFinite(at) || !isInPrizeWindow(at, startMs, endMs)) continue;
@@ -1622,7 +1634,7 @@ export interface PrizeFindingCandidate {
   authors: number[];
   verifiedSeverity: Severity;
   findingType: string;
-  missionBoard: MissionBoardKey;
+  missionBoard: MissionBoardKey | null;
   missionShort: string;
   fix: FixStatus;
   awardedCp: number;
@@ -1636,6 +1648,10 @@ const PRIZE_MISSION_ORDER: Record<MissionBoardKey, number> = {
   "core-libraries": 3,
   "auxiliary-apps": 4,
 };
+
+function prizeMissionOrder(board: MissionBoardKey | null): number {
+  return board === null ? Number.MAX_SAFE_INTEGER : PRIZE_MISSION_ORDER[board];
+}
 
 const PRIZE_SEV_ORDER: Record<Severity, number> = {
   critical: 4,
@@ -1654,7 +1670,7 @@ const PRIZE_FIX_ORDER: Record<FixStatus, number> = {
 
 const findingLedgerStats = (() => {
   const map = new Map<string, { cp: number; firstAcceptedAt: string | null }>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     const root = resolveRootEntry(e.seq, ledgerBySeq);
     if (!root || root.event !== "finding-accepted" || !root.subject.startsWith("FND-")) continue;
     const cur = map.get(root.subject) ?? { cp: 0, firstAcceptedAt: null };
@@ -1681,7 +1697,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
     const atMs = Date.parse(rawDate);
     if (!Number.isFinite(atMs) || !isInPrizeWindow(atMs, startMs, endMs)) continue;
     const verifiedSeverity = o.verified_severity ?? f.claimed_severity;
-    const missionBoard = missionBoardOfSubject(f.id) ?? "core-protocol";
+    const missionBoard = missionBoardOfSubject(f.id);
     out.push({
       id: f.id,
       title: f.title,
@@ -1689,7 +1705,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
       verifiedSeverity,
       findingType: f.finding_type,
       missionBoard,
-      missionShort: MISSION_BOARDS[missionBoard].short,
+      missionShort: missionBoard === null ? "Other" : MISSION_BOARDS[missionBoard].short,
       fix: fixStatus(implementerEntriesFor(f.id)),
       awardedCp: stats?.cp ?? 0,
       acceptedAt: rawDate,
@@ -1697,7 +1713,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
   }
   return out.sort(
     (a, b) =>
-      PRIZE_MISSION_ORDER[a.missionBoard] - PRIZE_MISSION_ORDER[b.missionBoard] ||
+      prizeMissionOrder(a.missionBoard) - prizeMissionOrder(b.missionBoard) ||
       PRIZE_FIX_ORDER[b.fix] - PRIZE_FIX_ORDER[a.fix] ||
       PRIZE_SEV_ORDER[b.verifiedSeverity] - PRIZE_SEV_ORDER[a.verifiedSeverity] ||
       b.awardedCp - a.awardedCp ||
