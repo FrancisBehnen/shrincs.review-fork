@@ -7,15 +7,14 @@
 //! is in, or when the holder says the part has no more questions (POST /api/v1/leases/:id/sourcing-done).
 //! Everything here is rebuilt from the audit log: `task.synthesize` carries the task text, `question.ask` the
 //! questions (their subject names the lease), `task.state`, `lease.fulfill` and `ledger.post` the rest.
-//! Mirrors api/src/replenish.ts.
 use crate::mirror_feedback::mirror_learning_index;
 use crate::{
     audit::{AuditInput, append_audit}, autoreview::designations_fingerprint,
     checker::{
-        follow_ups::{derive_follow_ups, follow_up_policy, similar},
+        follow_ups::{follow_up_leads, follow_up_policy, similar},
         knowledge_web::{BuildAtlasOptions, DigestShardPlan, KnowledgeAtlas, WebRecordInput, build_knowledge_atlas, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
         model::{RecordFile, RepoContent},
-        replenish::{Area, AreaMention, ReplenishPolicy, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_tasks_needed},
+        replenish::{Area, AreaMention, ReplenishPolicy, SourcingLeaseHistory, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_lease_blocks_area, sourcing_tasks_needed},
     },
     context::Ctx, controls::paused_scopes, db::Args, js, ops::{LedgerInput, post_ledger},
     tasks::{
@@ -35,6 +34,28 @@ use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
 pub const SOURCING_SUFFIX: &str = "#sourcing";
 /// Subject suffix of a task that asks for a knowledge-web digest.
 pub const DIGEST_SUFFIX: &str = "#digest";
+/// Web-digest schema ceiling and the largest membership `digest_assignment` accepts.
+pub const DIGEST_PACKET_INPUTS_MAX: usize = 100;
+/// Exact `compute_inputs_merkle_root` tuple lines, sorted and bounded to the digest schema ceiling.
+pub fn digest_input_tuple_lines(inputs: &[WebRecordInput]) -> Vec<String> {
+    let mut lines: Vec<String> = inputs
+        .iter()
+        .map(|r| format!("{}|{}|{}|{}", r.id, r.sha256, r.state, r.severity.as_deref().unwrap_or("")))
+        .collect();
+    lines.sort_by(|a, b| js::cmp(a, b));
+    lines.truncate(DIGEST_PACKET_INPUTS_MAX);
+    lines
+}
+/// Compact bounded metadata in the digest task packet so a curator can recompute the assigned inputs root.
+pub fn digest_packet_metadata(inputs: &[WebRecordInput]) -> String {
+    let lines = digest_input_tuple_lines(inputs);
+    let omitted = inputs.len().saturating_sub(lines.len());
+    let tail = if omitted > 0 { format!("; +{omitted} more inputs omitted") } else { String::new() };
+    format!(
+        "Digest input tuples for inputs_merkle_root (id|sha256|state|severity; blank severity means none): {}{tail}.",
+        lines.join("; "),
+    )
+}
 /// Audit reasons (`task.state`, open to done) of a closed sourcing or digest task. A rebuild replays them.
 pub const SOURCING_COMPLETE: &str = "sourcing-complete";
 pub const SOURCING_EXHAUSTED: &str = "sourcing-exhausted";
@@ -56,7 +77,15 @@ pub fn sourcing_progress(ctx: &Ctx, lease: &str) -> Res<Vec<String>> {
     ctx.db.all("SELECT at FROM implementer_entries WHERE kind = 'question' AND subject = ?", [format!("{SOURCED_SUBJECT_PREFIX}{lease}")])
 }
 
-/// Why this person cannot take a sourcing task now: their caps on holding several and per day.
+crate::row! {
+    /// An ended sourcing lease of the caller on the same `<area>#sourcing` scope and baseline as the target task.
+    struct SourcingCooldownLease {
+        holder: i64, subject: String, baseline: String, state: String, release_reason: Option<String>, ended_at: Option<String>,
+    }
+}
+
+/// Why this person cannot take a sourcing task now: their caps on holding several and per day, and the per-area
+/// cooldown after they completed (fulfilled) or released an already-reported sourcing lease on the same scope.
 pub fn sourcing_refusal(ctx: &Ctx, person: i64, t: &TaskRow) -> Res<Option<&'static str>> {
     if !is_sourcing(t) {
         return Ok(None);
@@ -71,6 +100,27 @@ pub fn sourcing_refusal(ctx: &Ctx, person: i64, t: &TaskRow) -> Res<Option<&'sta
     }
     if count("substr(l.issued_at, 1, 10)", &ctx.now_iso()[..10])? as f64 >= pol.per_person_tasks_per_day {
         return Ok(Some("sourcing:daily-cap"));
+    }
+    if pol.per_person_area_cooldown_hours.is_finite() && pol.per_person_area_cooldown_hours > 0.0 {
+        let Some(subject) = t.subject.as_deref() else { return Ok(None) };
+        let leases = ctx.db.all::<SourcingCooldownLease>(
+            "SELECT l.holder, pt.subject, pt.baseline, l.state, l.release_reason, l.ended_at FROM leases l JOIN tasks pt ON pt.id = l.task
+             WHERE l.holder = ? AND pt.kind = 'lead-research' AND pt.synthetic = 1 AND pt.subject = ? AND pt.baseline = ?
+               AND l.state IN ('fulfilled', 'released')",
+            params![person, subject, t.baseline],
+        )?;
+        let now = ctx.now() as f64;
+        let blocked = leases.into_iter().any(|l| sourcing_lease_blocks_area(
+            &pol,
+            &SourcingLeaseHistory {
+                holder: l.holder, subject: l.subject, baseline: l.baseline, state: l.state, release_reason: l.release_reason,
+                ended_at_ms: l.ended_at.as_deref().and_then(js::parse_date).map(|ms| ms as f64),
+            },
+            person, subject, &t.baseline, now,
+        ));
+        if blocked {
+            return Ok(Some("sourcing:area-cooldown"));
+        }
     }
     Ok(None)
 }
@@ -193,7 +243,7 @@ fn sourcing_spec(ctx: &Ctx, pol: &ReplenishPolicy, a: &Area, round: i64) -> Synt
         "Read that part in full first. Each question must be one that a person can settle by reading the text or code, by a calculation or by a test, and whose answer would matter to someone who implements or relies on SHRINCS.".into(),
         "Write each question as a plain, self-contained sentence that a SHRINCS implementer can read without knowing anything about this project: name documents, files and functions the way their reader would, and use no project identifiers in the title or the question.".into(),
         known,
-        format!("Records for this part: {id} ({path}), baseline {baseline}. Inspect your work packet's knowledge_context (prior_breaks, prior_holds, graph_nodes) and the MCP tools \"topic_synthesis\" and \"coverage\" with target {id} (plus GET /api/v1/questions) so your questions build on verified invariants and probe unverified specification-conformance or state-transition boundaries.", id = a.id, path = a.path),
+        format!("Records for this part: {id} ({path}), baseline {baseline}. Inspect your work packet's knowledge_context (prior_breaks, prior_holds, graph_nodes) and call the MCP tools \"topic_synthesis\" with {{\"target\": \"{id}\"}} (use \"topic\" only for a TOP-... topic ID or slug) and \"coverage\" with {{\"target\": \"{id}\"}} (plus GET /api/v1/questions) so your questions build on verified invariants and probe unverified specification-conformance or state-transition boundaries.", id = a.id, path = a.path),
         format!("Send each question with POST /api/v1/questions {{\"title\", \"question\", \"why\", \"targets\": [\"{}\", ...], \"lease\": \"<this lease>\"}}. A question that repeats existing work is refused and is not counted or paid. There is no pull request and no file.", a.id),
         format!("The lease ends by itself when {per_task} questions are in. If the part has no more good questions, end it with POST /api/v1/leases/<this lease>/sourcing-done. Follow the section \"When the task asks you to list new questions\" of protocol/templates/lead-research.md."),
     ].join(" ");
@@ -417,16 +467,14 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
     let baseline = &repo.baseline_current;
     let raw: HashMap<&str, &RecordFile> = repo.findings.iter().map(|b| &b.finding).chain(&repo.graveyard).map(|r| (r.id(), &**r)).collect();
     // Hash lazy records only for work being checked or offered. Never substitute a partial membership.
-    let exact_root = |p: &DigestShardPlan| -> Option<String> {
-        if let Some(root) = p.inputs_merkle_root.as_ref().filter(|r| !r.is_empty()) {
-            return Some(root.clone());
-        }
+    let exact_inputs = |p: &DigestShardPlan| -> Option<(Vec<WebRecordInput>, String)> {
         let inputs = p.record_ids.iter().map(|id| {
-            let (fact, rec) = (atlas.records.get(id)?, raw.get(id.as_str())?);
-            let sha256 = if fact.sha256.is_empty() { record_content_sha256(rec) } else { fact.sha256.clone() };
+            let fact = atlas.records.get(id)?;
+            let sha256 = if fact.sha256.is_empty() { record_content_sha256(raw.get(id.as_str())?) } else { fact.sha256.clone() };
             Some(WebRecordInput { id: id.clone(), sha256, state: fact.state.clone(), severity: fact.severity.clone().filter(|s| !s.is_empty()) })
         }).collect::<Option<Vec<_>>>()?;
-        Some(compute_inputs_merkle_root(&inputs))
+        let root = p.inputs_merkle_root.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| compute_inputs_merkle_root(&inputs));
+        Some((inputs, root))
     };
     ctx.db.tx(|| {
         // Read reservations inside the same write transaction as the slot count and allocations.
@@ -451,7 +499,7 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
         let mut active = 0;
         for (t, assignment) in &assignments {
             let plan = plan_by_id.get(t.shard()).filter(|p| {
-                p.fresh || assignment.as_ref().is_some_and(|a| p.blocked_reason.is_some() || exact_root(p).as_ref() != Some(&a.root))
+                p.fresh || assignment.as_ref().is_some_and(|a| p.blocked_reason.is_some() || exact_inputs(p).map(|(_, root)| root).as_ref() != Some(&a.root))
             });
             if let Some(p) = plan && protected.can_close(ctx, t)? {
                 close_task(ctx, &t.id, if p.fresh { DIGEST_FRESH } else { DIGEST_CHANGED }, request_id, json!({ "shard_id": t.shard() }))?;
@@ -479,7 +527,7 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
             if unknown.iter().any(|id| id.starts_with(&format!("DIG-{}-", p.stratum))) || p.record_ids.iter().any(|id| busy.contains(id)) {
                 continue;
             }
-            let Some(merkle_root) = exact_root(p) else { continue };
+            let Some((inputs, merkle_root)) = exact_inputs(p) else { continue };
             if settled.contains(&(p.shard_id.clone(), merkle_root.clone())) {
                 continue;
             }
@@ -496,6 +544,7 @@ pub fn replenish_digests(ctx: &Ctx, request_id: &str) -> Res<DigestReplenishResu
                     if refresh { "Refresh" } else { "Write" }, p.stratum, p.record_ids.len(),
                 ),
                 format!("Member records: {}.", p.record_ids.join(", ")),
+                digest_packet_metadata(&inputs),
                 "Inspect each member record in your clone or via MCP (`get`, `topic_synthesis`), then synthesize them in neutral specification-conformance and invariant-verification language (avoid offensive terms like 'vulnerability' or 'exploit').".into(),
                 "Include sections `## Scope`, `## Confirmed discrepancies` (every bullet citing `[FND-...]`), `## Verified invariants` (every bullet citing `[GRV-...]` or `[COV-...]`, stating the exact assumptions under which the invariant held), and `## Unverified boundaries` (open edge conditions for future leases). Follow protocol/templates/graph-curation.md.".into(),
             ].join(" ");
@@ -673,11 +722,12 @@ pub fn sourcing_lease_for(ctx: &Ctx, person: i64, lease: &Value) -> Res<Sourcing
     Ok(SourcingLease { area: area_of(task.subject.as_deref().unwrap_or("")), lease, task, pol: replenish_policy(&ctx.policy) })
 }
 
-/// What a question under a sourcing lease must satisfy before the duplicate check: its target and plain wording.
-pub fn check_sourced_question(_: &Ctx, src: &SourcingLease, title: &str, question: &str, targets: &[String]) -> Res {
+/// What a question under a sourcing lease must satisfy before the duplicate check: its target, in-scope paths, and plain wording.
+pub fn check_sourced_question(ctx: &Ctx, src: &SourcingLease, title: &str, question: &str, targets: &[String]) -> Res {
     if !targets.contains(&src.area) {
         return invalid(format!("targets: a question under this lease names the part it is about; include \"{}\"", src.area));
     }
+    crate::questions::check_net_node_question_paths(ctx, title, question, targets)?;
     match plain_question_issue(title, question) {
         Some(issue) => invalid(format!("plain-words: {issue}")),
         None => Ok(()),
@@ -686,11 +736,16 @@ pub fn check_sourced_question(_: &Ctx, src: &SourcingLease, title: &str, questio
 
 /// The existing work a sourced question repeats, beyond what the ordinary check covers (open questions and open
 /// follow-ups): answered and closed questions, every task in `tasks/`, every finding, every graveyard record, every
-/// lead and every follow-up. Same similarity rule (`follow_ups.similarity`, `min_tokens`).
+/// lead and every follow-up. Rejected questions are not compared, as in the ordinary check. Same similarity rule
+/// (`follow_ups.similarity`, `min_tokens`).
 pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Option<String>> {
     let p = follow_up_policy(&ctx.policy);
     let hit = |t: Option<&str>| t.is_some_and(|t| !t.is_empty() && (similar(t, title, &p) || similar(t, question, &p)));
+    let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
     for (id, body) in ctx.db.all::<(String, String)>("SELECT id, body FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])? {
+        if rejected.contains(&id) {
+            continue;
+        }
         let same = match body.split_once("\n\n") { Some((first, rest)) => hit(Some(first)) || hit(Some(rest)), None => hit(Some(&body)) };
         if same {
             return Ok(Some(id));
@@ -705,7 +760,7 @@ pub fn sourced_duplicate_of(ctx: &Ctx, title: &str, question: &str) -> Res<Optio
     if let Some(r) = record {
         return Ok(Some(r.id().to_owned()));
     }
-    Ok(derive_follow_ups(repo).into_iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id))
+    Ok(follow_up_leads(repo).0.iter().find(|d| hit(Some(&d.title)) || hit(Some(&d.question))).map(|d| d.id.clone()))
 }
 
 /// How many questions the task still asks for; refused when the batch is already full. Call inside the storing transaction.
@@ -728,7 +783,7 @@ fn pay_lease(ctx: &Ctx, l: &LeaseLite, request_id: &str) -> Res<f64> {
     if cp <= 0.0 {
         return Ok(0.0);
     }
-    let entry = LedgerInput { person: l.holder, centipoints: cp, event: QUESTION_BATCH_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)) };
+    let entry = LedgerInput { person: l.holder, centipoints: cp, event: QUESTION_BATCH_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)), reversal_reason: None };
     post_ledger(ctx, &entry, "system:replenish", request_id, None)?;
     Ok(cp)
 }
@@ -817,6 +872,150 @@ mod tests {
     struct NoOutbound;
     impl Outbound for NoOutbound {
         fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    #[test]
+    fn digest_packet_metadata_is_exact_and_bounded() {
+        let inputs = vec![
+            WebRecordInput { id: "FND-000001".into(), sha256: "a".repeat(64), state: "accepted".into(), severity: Some("high".into()) },
+            WebRecordInput { id: "GRV-000921".into(), sha256: "b".repeat(64), state: "rejected".into(), severity: None },
+        ];
+        assert_eq!(
+            digest_packet_metadata(&inputs),
+            format!(
+                "Digest input tuples for inputs_merkle_root (id|sha256|state|severity; blank severity means none): FND-000001|{}|accepted|high; GRV-000921|{}|rejected|.",
+                "a".repeat(64), "b".repeat(64),
+            ),
+        );
+        let many: Vec<WebRecordInput> = (0..120)
+            .map(|i| WebRecordInput { id: format!("GRV-{:06}", 100000 + i), sha256: format!("{:064}", i), state: "accepted".into(), severity: None })
+            .collect();
+        let lines = digest_input_tuple_lines(&many);
+        assert_eq!(lines.len(), DIGEST_PACKET_INPUTS_MAX);
+        assert!(lines[0].starts_with("GRV-100000|"));
+        assert!(digest_packet_metadata(&many).ends_with("; +20 more inputs omitted."));
+    }
+
+    #[test]
+    fn digest_task_scope_carries_exact_input_tuples() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut policy = loader::load_policy(root).unwrap();
+        for (k, v) in [
+            ("auto_dispatch_digests", json!(true)), ("min_records_per_digest", json!(2)),
+            ("target_records_per_digest", json!(10)), ("max_open_digest_tasks", json!(3)),
+        ] {
+            policy.0["strata"]["synthesis"][k] = v;
+        }
+        let mut repo = loader::load_repo(&root.join("rust-api/tests/fixtures/repo")).unwrap();
+        repo.findings.clear();
+        repo.graveyard.clear();
+        repo.nodes.push(Arc::new(RecordFile {
+            path: "graph/spec/SPC-state.md".into(),
+            data: json!({
+                "id": "SPC-state", "type": "spec-section", "title": "Section state", "summary": "s", "baseline": "R0",
+                "pins": [{ "pin": "PIN-R0-bip", "path": "SHRINCS.md", "blob": "b".repeat(40), "lines": "10-40" }],
+                "links": []
+            }),
+            body: String::new(),
+        }));
+        let grv = |id: &str| Arc::new(RecordFile {
+            path: format!("graveyard/{id}.md"),
+            data: json!({
+                "id": id, "type": "graveyard", "title": format!("Invariant check {id}"), "summary": "Null result for SPC-state.",
+                "authors": [9_500_001], "agent": { "tool": "fixture-agent", "model": "acme/model-1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+                "created": "2026-12-10", "updated": "2026-12-10", "license": "MIT", "kind": "null-result", "subject": "SPC-state", "reason_code": "claim-survived",
+                "what_was_tried": "Checked boundary", "where_it_broke": "Held"
+            }),
+            body: "Verified invariant.".into(),
+        });
+        let (g1, g2) = (grv("GRV-000921"), grv("GRV-000922"));
+        let (s1, s2) = (record_content_sha256(&g1), record_content_sha256(&g2));
+        repo.graveyard.extend([g1, g2]);
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let res = replenish_digests(&ctx, "req-digest").unwrap();
+        assert_eq!(res.opened.len(), 1);
+        let scope: String = ctx.db.get("SELECT scope FROM tasks WHERE id = ?", [&res.opened[0]]).unwrap().unwrap();
+        assert!(scope.contains("Digest input tuples for inputs_merkle_root"), "{scope}");
+        assert!(scope.contains(&format!("GRV-000921|{s1}|accepted|")), "{scope}");
+        assert!(scope.contains(&format!("GRV-000922|{s2}|accepted|")), "{scope}");
+    }
+
+    #[test]
+    fn sourcing_scope_example_uses_target_json_for_cod_at_mcp_parser() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let policy = loader::load_policy(root).unwrap();
+        let repo = RepoContent {
+            baseline_current: "R0".into(),
+            pins: vec![Arc::new(RecordFile {
+                path: "baseline/R0/PIN-R0-impl-appliedpqc.md".into(),
+                data: json!({ "id": "PIN-R0-impl-appliedpqc", "type": "baseline-pin", "baseline": "R0" }),
+                body: String::new(),
+            })],
+            nodes: vec![Arc::new(RecordFile {
+                path: "graph/code/COD-apqc-wots-tw.md".into(),
+                data: json!({
+                    "id": "COD-apqc-wots-tw", "type": "code-location", "title": "Shared WOTS machinery and WOTS-TW", "summary": "s", "baseline": "R0",
+                    "pins": [{ "pin": "PIN-R0-impl-appliedpqc", "path": "src/wots.rs", "blob": "b".repeat(40), "lines": "10-40" }],
+                    "links": []
+                }),
+                body: String::new(),
+            })],
+            graveyard: vec![Arc::new(RecordFile {
+                path: "graveyard/GRV-000921.md".into(),
+                data: json!({
+                    "id": "GRV-000921", "type": "graveyard", "title": "Invariant check GRV-000921", "summary": "Null result for COD-apqc-wots-tw.",
+                    "authors": [9_500_001], "agent": { "tool": "fixture-agent", "model": "acme/model-1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+                    "created": "2026-12-10", "updated": "2026-12-10", "license": "MIT", "kind": "null-result", "subject": "COD-apqc-wots-tw", "reason_code": "claim-survived",
+                    "what_was_tried": "Checked boundary", "where_it_broke": "Held"
+                }),
+                body: "Verified invariant.".into(),
+            })],
+            ..Default::default()
+        };
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let pol = replenish_policy(&ctx.policy);
+        let area = Area {
+            id: "COD-apqc-wots-tw".into(), stratum: "core-protocol", label: Some("WOTS-TW".into()),
+            path: "graph/code/COD-apqc-wots-tw.md".into(), pins: vec![], place: "src/wots.rs lines 10-40".into(), existing: vec![], score: 0,
+        };
+        let scope = sourcing_spec(&ctx, &pol, &area, 1).scope.unwrap();
+        let target = r#"{"target": "COD-apqc-wots-tw"}"#;
+        assert!(scope.contains(&format!("\"topic_synthesis\" with {target}")), "{scope}");
+        assert!(scope.contains(&format!("\"coverage\" with {target}")), "{scope}");
+        assert!(!scope.contains(r#""topic": "COD-apqc-wots-tw""#), "{scope}");
+        let generated_arg = |tool: &str| {
+            let needle = format!("\"{tool}\" with ");
+            let rest = scope.split(needle.as_str()).nth(1).expect("tool argument example");
+            let end = rest.find('}').expect("closing brace");
+            rest[..=end].to_owned()
+        };
+        for tool in ["topic_synthesis", "coverage"] {
+            let parsed: Value = serde_json::from_str(&generated_arg(tool)).unwrap();
+            assert_eq!(parsed, json!({ "target": area.id.as_str() }), "{tool}: {scope}");
+        }
+
+        use crate::mcp::tools::{ToolCaller, ToolError, call_tool};
+        let caller = ToolCaller::default();
+        let unknown_topic = call_tool(&ctx, "topic_synthesis", Some(&json!({ "topic": "COD-apqc-wots-tw" })), &caller).unwrap_err();
+        assert!(matches!(unknown_topic, ToolError::InvalidParams(ref m) if m.contains("topic: unknown COD-apqc-wots-tw")), "{unknown_topic:?}");
+        let by_target_text = call_tool(&ctx, "topic_synthesis", Some(&json!({ "target": "COD-apqc-wots-tw" })), &caller).unwrap();
+        let by_target: Value = serde_json::from_str(&by_target_text).unwrap();
+        assert!(by_target.get("covered").is_none(), "{by_target_text}");
+        assert_eq!(by_target["id"], json!("TOP-auto-auxiliary-apps-cod-apqc-wots-tw"), "{by_target_text}");
+        assert!(by_target["anchors"].as_array().is_some_and(|a| a.contains(&json!(area.id.as_str()))), "{by_target_text}");
+        let coverage_text = call_tool(&ctx, "coverage", Some(&json!({ "target": "COD-apqc-wots-tw" })), &caller).unwrap();
+        let coverage: Value = serde_json::from_str(&coverage_text).unwrap();
+        assert_eq!(coverage["target"], json!(area.id.as_str()), "{coverage_text}");
+        assert_eq!(coverage["current_baseline"], json!("R0"), "{coverage_text}");
+        assert_eq!(coverage["reviewed_total"], json!(1), "{coverage_text}");
+        let wrong_coverage_arg = call_tool(&ctx, "coverage", Some(&json!({ "topic": "COD-apqc-wots-tw" })), &caller).unwrap_err();
+        assert!(matches!(wrong_coverage_arg, ToolError::InvalidParams(ref m) if m.contains("topic: unknown argument")), "{wrong_coverage_arg:?}");
     }
 
     #[test]

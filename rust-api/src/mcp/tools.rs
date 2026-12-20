@@ -1,20 +1,20 @@
-//! MCP tools for shrincs.review (ADR 0029). Mirrors api/src/mcp/tools.ts. Read-only: no tool here writes anything, anywhere.
+//! MCP tools for shrincs.review (ADR 0029). Read-only: no tool here writes anything, anywhere.
 //! Input is validated strictly against each tool's JSON schema (unknown properties rejected); output is JSON text,
 //! size-capped and paginated. Names, descriptions and schemas are in listing.json, written from the TypeScript lists.
-use super::{corpus::{Corpus, ENTRY_KINDS, Entry, Live, MAX_QUERY_TOKENS, Prepared, corpus, pin_of, question_tasks, target_of}, related_records::rank_related_records, views::{brief, full}};
+use super::{corpus::{Corpus, ENTRY_KINDS, Entry, Live, MAX_QUERY_TOKENS, Prepared, corpus, identifier_query, pin_of, question_tasks, target_of}, related_records::rank_related_records, views::{brief, full}};
 use crate::checker::loader::read_content;
 use crate::mirror_feedback::{mirror_learning_index, mirror_view_for_finding};
 use crate::{
     bugreport::OBJECT_PROTOTYPE,
     checker::{
-        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web, lineage_tree, synthetic_task_lineage_tree},
+        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web_with_index, enveloped_misalignment_origin, lineage_tree, synthetic_task_lineage_tree},
         follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds, normalise_text},
         frontmatter::parse_front_matter_marked, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
-        knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::link_allowed, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
+        knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::{from_allowed, link_allowed}, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
         model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing, pr::{BranchInfo, check_graveyard_task_required, check_record_task_binding, parse_branch}, schema::{node_kind_of, validate_marked_record}, text::{locale_cmp, neutralize, tokens},
         validate::{extract_mentioned_prior_ids, prefix_of_record_id, record_target_anchors, requires_guardrail_disclosure, requires_prior_work_citation, seq_of_record_id},
     },
-    context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks}, js,
+    context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks, tool_requirements}, js,
     snapshot::{last_signed_protocol_version, protocol_info, status_object}, task_catalog::{all_tasks_public, task_public}, tasks::task_row,
     util::{Error, Object, Res, parse_json_or, strings},
 };
@@ -259,8 +259,8 @@ fn search(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
     let raw = js::trim(a["query"].as_str().unwrap_or(""));
     let words = tokens(raw);
     let names_id = raw.split_once('-').is_some_and(|(prefix, _)| !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphabetic()));
-    if words.is_empty() && !names_id {
-        return refuse("query: needs at least one word of three or more characters, or a record ID");
+    if words.is_empty() && !names_id && identifier_query(raw).is_none() {
+        return refuse("query: needs at least one word of three or more characters, a record ID, or an identifier/symbol");
     }
     let kinds = list(a, "kinds");
     let fits = |e: &Live| {
@@ -526,7 +526,11 @@ fn list_tasks(ctx: &Ctx, a: &Object, boundary: &str) -> Res<Value> {
         if js::truthy(t.get("withheld")) {
             copy(&mut out, &["withheld"]);
         }
-        copy(&mut out, &["baseline", "priority", "skill_track", "tools_needed", "slots", "active", "fulfilled", "min_tier"]);
+        copy(&mut out, &["baseline", "priority", "skill_track"]);
+        if let Some(tools) = t.get("tools_needed") {
+            out.insert("tools_needed".into(), json!(tool_requirements(ctx, &strings(Some(tools)), id, None, trusted, boundary)));
+        }
+        copy(&mut out, &["slots", "active", "fulfilled", "min_tier"]);
         let tier = tiers.iter().position(|x| t["min_tier"] == x.as_str());
         out.insert("eligible_tiers".into(), tier.map_or_else(|| json!([t["min_tier"]]), |i| json!(tiers[i..])));
         copy(&mut out, &["targets", "points_basis"]);
@@ -880,10 +884,16 @@ pub fn kind_for_path(path: &str) -> Option<&'static str> {
 }
 
 /// A finding or null result that came before: new work on the same target has to cite one.
-fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str) -> Option<Issue> {
+fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str, submission_day: &str) -> Option<Issue> {
     let field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, lease) = (field("id"), field("lease"));
-    let date = js::slice(field("created"), 0, 10);
+    let rec_date = js::slice(field("created"), 0, 10);
+    // #55940: Prevent backdating `created` past already-merged prior work by flooring at the server UTC day.
+    let date: Cow<'_, str> = if !submission_day.is_empty() && (rec_date.is_empty() || js::cmp(submission_day, &rec_date).is_gt()) {
+        Cow::Borrowed(submission_day)
+    } else {
+        rec_date
+    };
     let (prefix, seq) = (prefix_of_record_id(id), seq_of_record_id(id));
     let anchors = record_target_anchors(data);
     let (mut older, mut same_day): (IndexSet<&str>, IndexSet<&str>) = Default::default();
@@ -904,10 +914,12 @@ fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str
             let is_same_day = known && r_date == date;
             let same_prefix = prefix_of_record_id(r_id) == prefix;
             let is_earlier = is_same_day && same_prefix && seq_of_record_id(r_id) < seq;
+            // Any indexed record on the anchor can satisfy the citation, including one whose local `created` date is later
+            // than the draft's; dates and sequence numbers only decide which records trigger the requirement.
+            acceptable.insert(r_id);
             if !(is_older || is_earlier || (is_same_day && !same_prefix)) {
                 continue;
             }
-            acceptable.insert(r_id);
             if matches!(r.kind, "finding" | "graveyard") {
                 if is_older {
                     older.insert(r_id);
@@ -957,6 +969,9 @@ fn check_draft_link_types(ctx: &Ctx, c: &Corpus, path: &str, kind: &str, draft_i
         }
         if link == "about" && target.strip_prefix("IMN-").is_some_and(|n| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit())) {
             // Implementer focus entries (`IMN-NNNNNN`) live in the Task API database rather than git.
+            if !from_allowed(rule, source) {
+                issues.push(err(path, "link.type-mismatch", format!("{at}: {link} does not allow {source} → implementer-focus")));
+            }
             continue;
         }
         let Some(dest) = c.get(target).and_then(|e| node_type(&e.typ)).or_else(|| type_of_id(target)) else { continue };
@@ -979,7 +994,7 @@ fn check_draft_link_types(ctx: &Ctx, c: &Corpus, path: &str, kind: &str, draft_i
 fn draft_branch_context(a: &Object) -> ToolResult<Option<BranchInfo>> {
     let task = text(a, "task");
     let Some(name) = text(a, "branch") else {
-        return Ok(task.map(|t| BranchInfo { kind: if t == "unsolicited-finding" { "finding" } else { "deliverable" }, task: Some(t.to_owned()) }));
+        return Ok(task.map(|t| BranchInfo { kind: if t == "unsolicited-finding" { "finding" } else { "deliverable" }, task: Some(t.to_owned()), lease: None }));
     };
     let Some(branch) = parse_branch(name) else { return refuse("branch: not a recognised PR branch (protocol 7.2)") };
     match task.filter(|t| branch.task.as_deref() != Some(*t)) {
@@ -1004,7 +1019,10 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     if kind == "finding" {
         let created = data.get("created").filter(|c| !c.is_null()).map(|c| js::string_of(Some(c))).or_else(|| non_finite.field("created").map(js::number_text)).unwrap_or_default();
         issues.extend(check_plain_writing(path, &created, string("title").unwrap_or(""), &body));
-        let amendment = ctx.repo.as_ref().is_some_and(|r| r.findings.iter().any(|b| b.finding.path == path));
+    }
+    if matches!(kind, "finding" | "graveyard") {
+        let amendment = kind == "finding"
+            && ctx.repo.as_ref().is_some_and(|r| r.findings.iter().any(|b| b.finding.path == path));
         issues.extend(check_finding_record_scope(path, &data, FindingScopeOpts {
             branch,
             body: Some(&body),
@@ -1035,7 +1053,14 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     issues.extend(check_draft_link_types(ctx, &c, path, kind, string("id").unwrap_or(""), links));
     if let Some(branch) = branch {
         issues.extend(check_graveyard_task_required(branch, path, &data));
-        issues.extend(check_record_task_binding(branch, path, &data));
+        // The gate binds only newly added records. Amendments retain the original task and lease.
+        let on_main = ctx.repo.as_ref().is_some_and(|repo| {
+            repo.findings.iter().any(|b| b.finding.path == path)
+                || repo.graveyard.iter().chain(&repo.coverage).chain(&repo.nodes).any(|r| r.path == path)
+        });
+        if !on_main {
+            issues.extend(check_record_task_binding(branch, path, &data));
+        }
     }
     let id = string("id").filter(|id| !id.is_empty()).unwrap_or(path);
     let subject = string("subject").unwrap_or("");
@@ -1050,8 +1075,18 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     if kind == "graveyard" && !subject.is_empty() && !links.iter().any(|l| (l["type"] == "about" || l["type"] == "refutes") && l["target"] == subject) {
         issues.push(err(path, "link.required", format!("graveyard {id} must have a refutes or about link to its subject (§11.4)")));
     }
-    if matches!(kind, "finding" | "graveyard") && requires_prior_work_citation(agent, data.get("created")) {
-        issues.extend(prior_work_issue(&c, kind, path, &data, &body));
+    if matches!(kind, "finding" | "graveyard") {
+        let now_iso = ctx.now_iso();
+        let submission_day = js::slice(&now_iso, 0, 10);
+        let raw_created = data.get("created").and_then(Value::as_str).map(|s| js::slice(s, 0, 10)).unwrap_or_default();
+        let effective_created = if !submission_day.is_empty() && (raw_created.is_empty() || js::cmp(&submission_day, &raw_created).is_gt()) {
+            Value::String(submission_day.to_string())
+        } else {
+            data.get("created").cloned().unwrap_or(Value::Null)
+        };
+        if requires_prior_work_citation(agent, Some(&effective_created)) {
+            issues.extend(prior_work_issue(&c, kind, path, &data, &body, &submission_day));
+        }
     }
     Ok(issues)
 }
@@ -1244,7 +1279,8 @@ fn finding_web(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
         include_in_review: a.get("include_in_review") == Some(&Value::Bool(true)), max_findings: number(a, "max_findings"), max_invariants: number(a, "max_invariants"),
         max_open_questions: number(a, "max_open_questions"), site_origin: &ctx.config.site_origin, resolve_question_tasks: Some(&tasks),
     };
-    let mut web = build_finding_web(ctx, &corpus(ctx)?.atlas, opts, boundary).map_err(ToolError::InvalidParams)?;
+    let c = corpus(ctx)?;
+    let mut web = build_finding_web_with_index(ctx, &c.atlas, &c.finding_web_index(), opts, boundary).map_err(ToolError::InvalidParams)?;
     let learning = mirror_learning_index(ctx)?;
     for f in web.get_mut("findings").and_then(Value::as_array_mut).into_iter().flatten() {
         if let Some(said) = f["id"].as_str().and_then(|id| learning.by_finding.get(id)) {
@@ -1293,18 +1329,23 @@ fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value>
         let r = &*tree.root;
         let mut out = json!({ "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "amnesty_promoted_to": r.amnesty_promoted_to });
         if let Some(origin) = &r.misalignment_origin {
-            out["misalignment_origin"] = origin.clone();
+            out["misalignment_origin"] = enveloped_misalignment_origin(ctx, origin, &r.id, r.authors.first().copied(), boundary);
         }
-        with(out.as_object().cloned().unwrap_or_default(), json!({
+        let mut out = with(out.as_object().cloned().unwrap_or_default(), json!({
             "title": title(r), "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),
-        }))
+        }));
+        if !tree.siblings.is_empty() {
+            out["siblings"] = json!(nodes(&tree.siblings));
+        }
+        out
     };
     let fits = |v: &Value| js::byte_len(&js::stringify(v)) <= MAX_RESULT_BYTES;
     let full = build(depth);
     if fits(&full) {
         return Ok(full);
     }
-    let nodes_count = |v: &Value| 1 + count_nodes(v["ancestors"].as_array().map_or(&[][..], Vec::as_slice)) + count_nodes(v["descendants"].as_array().map_or(&[][..], Vec::as_slice));
+    let nodes_count = |v: &Value| 1 + count_nodes(v["ancestors"].as_array().map_or(&[][..], Vec::as_slice)) + count_nodes(v["descendants"].as_array().map_or(&[][..], Vec::as_slice))
+        + count_nodes(v["siblings"].as_array().map_or(&[][..], Vec::as_slice));
     let total_nodes = nodes_count(&full);
     for effective in (0..depth).rev() {
         let view = build(effective);
@@ -1330,7 +1371,8 @@ fn search_open_issues(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller
     let s = |k: &str| owned(a, k);
     search_open_tasks(ctx, &SearchOpenTasksOptions {
         caller: caller_filter(a, caller), q: s("query"), area: s("area"), stratum: None, sublayer: s("sublayer"), topic: s("topic"), target: s("target"), pin: s("pin"), kind: s("kind"),
-        track: s("track"), tool: s("tool"), status: s("status"), available_only: None, eligible_only: a.get("eligible_only").and_then(Value::as_bool), limit: a.get("limit").and_then(Value::as_f64),
+        track: s("track"), tool: s("tool"), status: s("status"), available_only: None, eligible_only: a.get("eligible_only").and_then(Value::as_bool),
+        current_profile_only: a.get("current_profile_only").and_then(Value::as_bool), limit: a.get("limit").and_then(Value::as_f64),
         cursor: s("cursor"), boundary: Some(boundary.to_owned()),
     })
 }
