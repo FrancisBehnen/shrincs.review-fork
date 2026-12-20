@@ -1,4 +1,4 @@
-//! Pull request state, checked against GitHub (issues 4539, 16785, 17658, 20850). Mirrors api/src/pr-reconcile.ts.
+//! Pull request state, checked against GitHub (issues 4539, 16785, 17658, 20850).
 //!
 //! The `prs` table is fed by webhook events only. When a `pr.merged` or `pr.closed` event never arrives (the API was
 //! restarting, a delivery was dropped), the row stays `open` for good: a pull request that failed a check once stays on its
@@ -10,7 +10,7 @@
 //! numbers of all open pull requests, or null. `GitHubPullReader` at the end is the client behind it.
 use crate::{
     http_client::{Base, Fault, Http, read_json, send, within}, issuefiler::ReadCredential,
-    audit::{AuditInput, append_audit}, context::{CallError, Ctx}, graveyard_mission::restore_misalignment_slots_for_closed_prs, js, leases::{has_active_lease_room, void_foreign_submissions}, ops::handle_event,
+    audit::{AuditInput, append_audit}, context::{CallError, Ctx}, graveyard_mission::restore_misalignment_slots_for_closed_prs, internal::release_fulfilled_leases_for_closed_prs, js, leases::{has_active_lease_room, lease_row, review_release_cooldown, void_foreign_submissions}, ops::handle_event,
     util::{Error, MIN, Ms, Object, Res, iso},
 };
 use rusqlite::params;
@@ -127,21 +127,27 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
         if affected.is_empty() {
             return Ok(dropped > 0);
         }
-        let now = ctx.now_iso();
+        let now_ms = ctx.now();
+        let now = iso(now_ms);
+        let release_reason = if exists_and_closed { "no-progress" } else { "invalid-submission" };
         let mut actions = vec![];
         for (id, holder, hard_deadline, misalignment) in affected {
             // Issue #36049: a real PR closed before pr.opened reached the API (e.g. gate auto-close for bad branch)
             // must preserve an unexpired lease as active rather than penalizing the holder with no-progress.
-            // 404/nonexistent PRs (SEC-API-H01) and past-deadline leases still release as no-progress. So does a lease
-            // whose holder took others while it counted as fulfilled: reopening it would put them over the lease limit,
-            // and linking closed PRs would then be a way to hold more leases than a claim allows. A misalignment
-            // verification lease with no recorded check releases its slot instead of reopening: five valid checks are
-            // still required and another verifier must be able to claim the restored slot.
+            // 404/nonexistent PRs (SEC-API-H01) release as invalid-submission and count toward cooldown and hoarding.
+            // A past-deadline lease releases as no-progress. So does a lease whose holder took others while it counted
+            // as fulfilled: reopening it would put them over the lease limit, and linking closed PRs would then be a
+            // way to hold more leases than a claim allows. A misalignment verification lease with no recorded check
+            // releases its slot instead of reopening: five valid checks are still required and another verifier must be
+            // able to claim the restored slot.
             let reopen = misalignment.is_none() && exists_and_closed && hard_deadline > now && has_active_lease_room(ctx, holder)?;
             if reopen {
                 ctx.db.run("UPDATE leases SET state = 'active', release_reason = NULL, ended_at = NULL WHERE id = ? AND state = 'fulfilled'", [&id])?;
             } else {
-                ctx.db.run("UPDATE leases SET state = 'released', release_reason = 'no-progress', ended_at = ? WHERE id = ? AND state = 'fulfilled'", [&now, &id])?;
+                ctx.db.run("UPDATE leases SET state = 'released', release_reason = ?, ended_at = ? WHERE id = ? AND state = 'fulfilled'", params![release_reason, &now, &id])?;
+                if release_reason == "invalid-submission" && let Some(lease) = lease_row(ctx, &id)? {
+                    review_release_cooldown(ctx, holder, &lease, release_reason, now_ms, request_id)?;
+                }
             }
             ctx.db.run("DELETE FROM submissions WHERE lease = ? AND pr = ?", params![id, pr])?;
             actions.push((id, reopen, misalignment));
@@ -150,7 +156,7 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
             let (op, next, reason, mut data) = if reopen {
                 ("lease.reopen", "active", "orphan-pr-closed", json!({ "pr": pr, "orphan_pr_closed_before_deadline": true }))
             } else {
-                ("lease.release", "released", "no-progress", json!({ "pr": pr, "release_reason": "no-progress", "orphan_pr_missing_or_closed": true }))
+                ("lease.release", "released", release_reason, json!({ "pr": pr, "release_reason": release_reason, "orphan_pr_missing_or_closed": true }))
             };
             if let Some(m) = misalignment.filter(|m| !m.is_empty()) {
                 data["misalignment_id"] = m.into();
@@ -166,6 +172,31 @@ fn release_bogus_orphan_submissions(ctx: &Ctx, pr: i64, request_id: &str, exists
 }
 
 const ACTOR: &str = "system:pr-reconcile";
+
+/// Issue #36585: record a `prs` row for a pull request GitHub confirmed, when the `pr.opened` webhook was missed.
+/// The row starts `open` so a following `pr.merged`/`pr.closed` event updates it as a webhook would; if that event
+/// fails, the next pass sees the recorded-open row and retries instead of leaving the orphan submission in place.
+fn backfill_pr(ctx: &Ctx, pr: i64, author_id: Option<i64>, request_id: &str) -> Res {
+    let Some(author) = author_id.filter(|a| *a > 0) else { return Ok(()) };
+    let sub = ctx.db.get::<(String, i64)>(
+        "SELECT s.lease, l.holder
+        FROM submissions s
+        JOIN leases l ON l.id = s.lease
+        WHERE s.pr = ?
+        ORDER BY s.closing DESC, s.at ASC
+        LIMIT 1", [pr],
+    )?;
+    let lease = sub.filter(|s| s.1 == author).map(|s| s.0);
+    ctx.db.tx(|| {
+        ctx.db.run(
+            "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
+            VALUES (?, ?, 'open', NULL, ?, ?)", params![pr, author, lease, ctx.now_iso()],
+        )?;
+        // GitHub named the author: as on `pr.opened`, links from anyone else are void, with what they fulfilled.
+        void_foreign_submissions(ctx, pr, author, request_id, ACTOR)?;
+        Ok(())
+    })
+}
 
 /// The event the webhook should have sent.
 fn apply_event(ctx: &Ctx, pr: i64, live: &PullState, request_id: &str, res: &mut ReconcileResult) -> Res {
@@ -197,35 +228,22 @@ fn apply_pull_state(ctx: &Ctx, checked: &mut CheckedAt, pr: i64, live: Option<&P
     if let Some(open) = open {
         // Issue #36585: backfill `prs` for confirmed-open orphan submissions so a missed pr.opened webhook
         // during a gate outage does not leave the PR unverified forever.
-        let sub = ctx.db.get::<(String, i64)>(
-            "SELECT s.lease, l.holder
-            FROM submissions s
-            JOIN leases l ON l.id = s.lease
-            WHERE s.pr = ?
-            ORDER BY s.closing DESC, s.at ASC
-            LIMIT 1", [pr],
-        )?;
-        let named = open.author_id.filter(|a| *a > 0);
-        if let Some(author) = named.or(sub.as_ref().map(|s| s.1)) {
-            let lease = sub.filter(|s| s.1 == author).map(|s| s.0);
-            ctx.db.tx(|| {
-                ctx.db.run(
-                    "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at)
-                VALUES (?, ?, 'open', NULL, ?, ?)", params![pr, author, lease, ctx.now_iso()],
-                )?;
-                // GitHub named the author: as on `pr.opened`, links from anyone else are void, with what they fulfilled.
-                if let Some(author) = named {
-                    void_foreign_submissions(ctx, pr, author, request_id, ACTOR)?;
-                }
-                Ok(())
-            })?;
-        }
+        backfill_pr(ctx, pr, open.author_id, request_id)?;
         checked.insert(pr, ctx.now());
         return Ok(());
     }
     checked.remove(&pr);
     match live.filter(|l| l.merged) {
-        Some(live) => apply_event(ctx, pr, live, request_id, res),
+        Some(live) => {
+            // GitHub named the author: links from anyone else are void before the merged event is applied.
+            if let Some(author) = live.author_id.filter(|a| *a > 0) {
+                void_foreign_submissions(ctx, pr, author, request_id, ACTOR)?;
+            }
+            // A merged PR whose pr.opened was also missed has no `prs` row: `handle_event`'s UPDATE would match
+            // nothing and the orphan submission would stay a candidate forever. Record the row before the event.
+            backfill_pr(ctx, pr, live.author_id, request_id)?;
+            apply_event(ctx, pr, live, request_id, res)
+        }
         None => {
             if release_bogus_orphan_submissions(ctx, pr, request_id, live.is_some())? {
                 res.closed.push(pr);
@@ -241,9 +259,14 @@ pub fn reconcile_prs(ctx: &Ctx, checked: &mut CheckedAt, stopped: &dyn Fn() -> b
     if stopped() {
         return Ok(res);
     }
-    // Known closed-unmerged PRs whose verification slot was never freed are repaired locally, without a GitHub call.
+    // Known closed-unmerged PRs whose verification slot or fulfilled lease was never freed are repaired locally, without a GitHub call.
     let now = ctx.now();
     for r in restore_misalignment_slots_for_closed_prs(ctx, None, &format!("pr-reconcile-slots-{now}"), ACTOR, now)? {
+        if !res.closed.contains(&r.pr) {
+            res.closed.push(r.pr);
+        }
+    }
+    for r in release_fulfilled_leases_for_closed_prs(ctx, None, &format!("pr-reconcile-closed-{now}"), ACTOR, now)? {
         if !res.closed.contains(&r.pr) {
             res.closed.push(r.pr);
         }
@@ -379,5 +402,120 @@ impl GitHubPullReader {
             "openPullNumbers" => self.open_pull_numbers().await,
             _ => Err(CallError::NotPorted("pull request reader client")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checker::loader,
+        context::{ApiConfig, ApiSecrets, App, CallError, Content, DiskLoader, Flags, Host, Outbound},
+        db::{Db, open_db},
+    };
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+
+    const NOW_MS: Ms = 1_797_300_000_000;
+
+    struct Clock;
+    impl Host for Clock {
+        fn now(&self) -> Ms { NOW_MS }
+        fn random(&self) -> f64 { 0.0 }
+        fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0; n] }
+    }
+
+    struct Reader {
+        asked: Arc<AtomicUsize>,
+        author: i64,
+    }
+    impl Outbound for Reader {
+        fn call(&self, dep: &str, function: &str, args: &[Value]) -> Result<Value, CallError> {
+            assert_eq!(dep, "pullReader");
+            match function {
+                "pull" => {
+                    let pr = args.first().and_then(Value::as_i64).unwrap();
+                    assert_eq!(pr, 4242);
+                    self.asked.fetch_add(1, SeqCst);
+                    Ok(json!({
+                        "state": "closed", "merged": true, "merged_at": iso(NOW_MS - MIN), "author_id": self.author,
+                    }))
+                }
+                "openPullNumbers" => Ok(json!([])),
+                _ => Err(CallError::NotPorted("the test")),
+            }
+        }
+    }
+
+    /// A merged orphan closing submission (no `prs` row, no `pr.opened` webhook) is recorded and reconciled on the
+    /// first pass; the second pass must see no candidate and make no GitHub call.
+    #[test]
+    fn merged_orphan_is_reconciled_on_first_pass_and_not_asked_again() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let author = 7001;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
+        let app = Arc::new(App::new(
+            Box::new(Clock), Box::new(Reader { asked: asked.clone(), author }), Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), Flags::default(), content,
+        ));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let at = iso(NOW_MS - 10 * MIN);
+        let (lease, task, pr) = ("LSE-TEST-1", "TASK-TEST-1", 4242);
+        ctx.db.run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES (?, ?, 1, ?, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)",
+            params![lease, task, author, at, at, iso(NOW_MS + MIN), iso(NOW_MS + 86_400_000), at],
+        ).unwrap();
+        ctx.db.run(
+            "INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, finding_id, at)
+             VALUES (?, ?, ?, 'claim-hash', ?, 1, NULL, ?)",
+            params![lease, pr, format!("https://github.com/shrincsnet/shrincs.review/pull/{pr}"), at, at],
+        ).unwrap();
+
+        assert_eq!(reconcile_candidates(&ctx, &CheckedAt::new(), BATCH).unwrap(), vec![pr]);
+
+        let mut checked = CheckedAt::new();
+        let first = reconcile_prs(&ctx, &mut checked, &|| false, &|_| {}).unwrap();
+        assert_eq!(first, ReconcileResult { asked: 1, merged: vec![pr], closed: vec![], failed: 0 });
+        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!(
+            ctx.db.get::<(i64, String, Option<String>)>("SELECT author, state, lease FROM prs WHERE pr = ?", [pr]).unwrap(),
+            Some((author, "merged".into(), Some(lease.into()))),
+        );
+        assert_eq!(reconcile_candidates(&ctx, &CheckedAt::new(), BATCH).unwrap(), Vec::<i64>::new());
+
+        let second = reconcile_prs(&ctx, &mut checked, &|| false, &|_| {}).unwrap();
+        assert_eq!(second, ReconcileResult::default());
+        assert_eq!(asked.load(SeqCst), 1);
+        assert!(checked.is_empty());
+    }
+
+    #[test]
+    fn backfill_pr_fails_closed_when_author_id_is_missing_or_non_positive() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
+        let app = Arc::new(App::new(
+            Box::new(Clock), Box::new(Reader { asked: Arc::new(AtomicUsize::new(0)), author: 7001 }), Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), Flags::default(), content,
+        ));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let at = iso(NOW_MS - 10 * MIN);
+        ctx.db.run(
+            "INSERT INTO leases (id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, state, last_checkpoint_at)
+             VALUES ('LSE-MISS-1', 'TASK-TEST-1', 1, 7001, 'graph-curation', '{}', ?, ?, ?, ?, 'fulfilled', ?)",
+            params![at, at, iso(NOW_MS + MIN), iso(NOW_MS + 86_400_000), at],
+        ).unwrap();
+        ctx.db.run(
+            "INSERT INTO submissions (lease, pr, pr_url, claim_hash, receipt_time, closing, finding_id, at)
+             VALUES ('LSE-MISS-1', 9999, 'https://github.com/shrincsnet/shrincs.review/pull/9999', 'h', ?, 1, NULL, ?)",
+            params![at, at],
+        ).unwrap();
+
+        backfill_pr(&ctx, 9999, None, "req-none").unwrap();
+        backfill_pr(&ctx, 9999, Some(0), "req-zero").unwrap();
+        backfill_pr(&ctx, 9999, Some(-1), "req-neg").unwrap();
+        assert_eq!(ctx.db.count("SELECT COUNT(*) FROM prs WHERE pr = 9999", []).unwrap(), 0);
     }
 }

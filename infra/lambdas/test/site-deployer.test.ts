@@ -2,13 +2,18 @@
 // in-process (own Fulcio-like CA, TSA and transparency-log key). No network, no AWS, no GitHub.
 import { createHash, generateKeyPairSync, sign, X509Certificate, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import * as d from "../site-deployer/der.ts";
-import { FULCIO, GITHUB_ACTIONS_ISSUER, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1, certExtensions, loadTrustedRoots, pae, verifyAttestation, verifyInclusionProof, type InclusionProof, type TrustedRoot } from "../site-deployer/attestation.ts";
-import { BUNDLE_ASSET, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, contentType, deploy, htmlPaths, parsePointer, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
-import { DEFAULT_LIMITS, makeTar, safePath, untarGz } from "../site-deployer/untar.ts";
-import { DEFAULTS, OPTIONAL_ENV, REQUIRED_ENV, handler, loadBundledRoots, loadConfig, makeSiteDeployer, readCapped, storePort, uploadPhase } from "../site-deployer/main.ts";
+import { AttestationError, FULCIO, GITHUB_ACTIONS_ISSUER, IN_TOTO_PAYLOAD_TYPE, IN_TOTO_STATEMENT_V1, SLSA_PROVENANCE_V1, certExtensions, loadTrustedRoots, pae, verifyAttestation, verifyInclusionProof, type InclusionProof, type TrustedRoot } from "../site-deployer/attestation.ts";
+import { BUNDLE_ASSET, POINTER_ASSET, PUT_CONCURRENCY, SITE_ASSET, cacheControl, contentType, deploy, htmlPaths, isHashedAsset, parsePointer, validatePrefix, type DeployConfig, type GithubPort, type ReleaseAsset, type StorePort } from "../site-deployer/handler.ts";
+import { STATE_CONTENT_ENCODING, STATE_CONTENT_TYPE, STATE_KEY_NAME, decodeDeployStateNdjsonGz } from "../site-deployer/state.ts";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_LIMITS, makeTar, readTarGzEntry, safePath, scanTarGz, streamRawTar, streamSelectedTarGz, untarGz } from "../site-deployer/untar.ts";
+import { DEFAULTS, MAX_INFLIGHT_UPLOAD_BYTES, OPTIONAL_ENV, REQUIRED_ENV, SITE_DOWNLOAD_TIMEOUT_MS, handler, loadBundledRoots, loadConfig, makeSiteDeployer, readCapped, storePort, uploadPhase, uploadStreamPhase } from "../site-deployer/main.ts";
+import { measureSiteOutput } from "../../../scripts/ops/check-site-archive-limits.ts";
 import { makeLogger } from "../lib/env.ts";
 import { FakeCdn, FakeInvoker, MemoryObjectStore, fakeFetch, jsonResponse } from "../lib/fakes.ts";
 
@@ -225,6 +230,51 @@ describe("attestation verification", () => {
     expect(() => verifyAttestation("{}", expected(DIGEST), ROOTS)).toThrow(/^bundle/);
   });
 
+  it("throws AttestationError (never TypeError) on null elements inside signatures, tlogEntries, rfc3161Timestamps, or subjects", () => {
+    const base = JSON.parse(makeBundle({ digest: DIGEST }));
+
+    // null element inside dsseEnvelope.signatures
+    const nullSig = structuredClone(base);
+    nullSig.dsseEnvelope.signatures = [null];
+    expect(() => verifyAttestation(JSON.stringify(nullSig), expected(DIGEST), ROOTS)).toThrow(AttestationError);
+
+    // null element inside tlogEntries and null logId
+    const nullTlog = structuredClone(base);
+    nullTlog.verificationMaterial.timestampVerificationData.rfc3161Timestamps = [];
+    nullTlog.verificationMaterial.tlogEntries = [null, { inclusionPromise: { signedEntryTimestamp: "" }, logId: null }];
+    expect(() => verifyAttestation(JSON.stringify(nullTlog), expected(DIGEST), ROOTS)).toThrow(AttestationError);
+
+    // null element inside rfc3161Timestamps
+    const nullTs = structuredClone(base);
+    nullTs.verificationMaterial.timestampVerificationData.rfc3161Timestamps = [null];
+    expect(() => verifyAttestation(JSON.stringify(nullTs), expected(DIGEST), ROOTS)).toThrow(AttestationError);
+
+    // null element inside st.subject
+    const key = ec();
+    const leafDer = leafCert(identity(), key.publicKey, FULCIO_CA);
+    const badStmt = {
+      _type: IN_TOTO_STATEMENT_V1,
+      subject: [null, { name: SITE_ASSET, digest: null }],
+      predicateType: SLSA_PROVENANCE_V1,
+      predicate: {
+        buildDefinition: {
+          externalParameters: { workflow: { ref: "refs/heads/main", repository: `https://github.com/${REPO}`, path: WORKFLOW } },
+        },
+      },
+    };
+    const payload = Buffer.from(JSON.stringify(badStmt));
+    const sig = new Uint8Array(sign("sha256", pae(IN_TOTO_PAYLOAD_TYPE, payload), key.privateKey));
+    const badSubjBundle = JSON.stringify({
+      verificationMaterial: {
+        certificate: { rawBytes: b64(leafDer) },
+        timestampVerificationData: { rfc3161Timestamps: [{ signedTimestamp: b64(rfc3161(sig, T0)) }] },
+        tlogEntries: [],
+      },
+      dsseEnvelope: { payload: b64(payload), payloadType: IN_TOTO_PAYLOAD_TYPE, signatures: [{ sig: b64(sig) }] },
+    });
+    expect(() => verifyAttestation(badSubjBundle, expected(DIGEST), ROOTS)).toThrow(AttestationError);
+  });
+
   describe("Rekor v2 Ed25519 Merkle inclusion proof and signed checkpoint", () => {
     const hashLeaf = (b: Uint8Array) => createHash("sha256").update(Buffer.concat([Buffer.of(0x00), b])).digest();
     const hashNode = (l: Uint8Array, r: Uint8Array) => createHash("sha256").update(Buffer.concat([Buffer.of(0x01), l, r])).digest();
@@ -431,7 +481,7 @@ class FakeGithub implements GithubPort {
 }
 
 class FakeStore implements StorePort {
-  objects = new Map<string, { body: Uint8Array; contentType?: string; cacheControl?: string; etag: string }>();
+  objects = new Map<string, { body: Uint8Array; contentType?: string; contentEncoding?: string; cacheControl?: string; etag: string }>();
   puts: string[] = [];
   deletes: string[] = [];
   private n = 0;
@@ -439,10 +489,20 @@ class FakeStore implements StorePort {
     const o = this.objects.get(key);
     return o ? { body: o.body, etag: o.etag } : undefined;
   }
-  async putState(key: string, body: string, ifMatch: string | undefined) {
+  async putState(
+    key: string,
+    body: string | Uint8Array,
+    ifMatch: string | undefined,
+    opts?: { contentType?: string; contentEncoding?: string },
+  ) {
     const cur = this.objects.get(key);
     if (ifMatch === undefined ? cur !== undefined : cur?.etag !== ifMatch) throw new Error("PreconditionFailed");
-    this.objects.set(key, { body: Buffer.from(body), etag: `e${++this.n}` });
+    this.objects.set(key, {
+      body: Buffer.from(body),
+      contentType: opts?.contentType,
+      contentEncoding: opts?.contentEncoding,
+      etag: `e${++this.n}`,
+    });
   }
   async list(prefix: string) {
     return [...this.objects.keys()].filter((k) => k.startsWith(prefix));
@@ -527,7 +587,10 @@ describe("deploy", () => {
     expect(s.store.puts.slice(firstHtml).every((k) => k.endsWith(".html"))).toBe(true);
     expect(s.invalidations[0]!.paths).toEqual(expect.arrayContaining(["/", "/index.html", "/about/", "/about", "/old.html", "/leftover.html"]));
     expect(s.invalidations[0]!.paths.some((p) => p.includes("_astro"))).toBe(false);
-    const state = JSON.parse(Buffer.from(s.store.objects.get("site/_deploy/state.json")!.body).toString());
+    const stateObj = s.store.objects.get(`site/_deploy/${STATE_KEY_NAME}`)!;
+    expect(stateObj.contentType).toBe(STATE_CONTENT_TYPE);
+    expect(stateObj.contentEncoding).toBe(STATE_CONTENT_ENCODING);
+    const state = await decodeDeployStateNdjsonGz(stateObj.body);
     expect(state).toMatchObject({ sha: SHA1, run_id: 4242, deployed_at: T0.toISOString() });
 
     // Same pointer again: nothing to do.
@@ -542,7 +605,7 @@ describe("deploy", () => {
     expect(s.store.puts.sort()).toEqual(["site/_astro/app.Zz98Yy76.css", "site/index.html"]);
     expect(s.store.objects.has("site/old.html")).toBe(false);
     expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(false);
-    expect(s.store.objects.has("site/_deploy/state.json")).toBe(true);
+    expect(s.store.objects.has(`site/_deploy/${STATE_KEY_NAME}`)).toBe(true);
     expect(s.invalidations[1]!.paths.sort()).toEqual(["/", "/index.html", "/old", "/old.html"]);
     // data/ untouched throughout.
     expect(s.store.objects.has("data/api-manifest.json") && s.store.objects.has("data/content/abc")).toBe(true);
@@ -710,15 +773,16 @@ describe("deploy", () => {
 
   it("uploads assets and HTML in parallel bounded by PUT_CONCURRENCY while keeping all assets before HTML", async () => {
     const s = setup();
+    const count = PUT_CONCURRENCY + 16;
     const files: Record<string, string> = {};
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < count; i++) {
       files[`_astro/chunk-${i}.js`] = `console.log(${i});`;
       files[`pages/p-${i}.html`] = `<p>${i}</p>`;
     }
     s.github.publish({ sha: SHA1, runId: 4242, files });
     let inFlight = 0;
     let maxInFlight = 0;
-    let assetsPending = 40;
+    let assetsPending = count;
     let htmlStartedWhileAssetsPending = false;
     const origPut = s.store.put.bind(s.store);
     s.store.put = async (o) => {
@@ -731,11 +795,11 @@ describe("deploy", () => {
       if (!o.key.endsWith(".html")) assetsPending--;
     };
     const r = await deploy(CFG, s.deps, now);
-    expect(r).toMatchObject({ outcome: "deployed", uploaded: 80 });
+    expect(r).toMatchObject({ outcome: "deployed", uploaded: count * 2 });
     expect(htmlStartedWhileAssetsPending).toBe(false);
     expect(maxInFlight).toBeGreaterThan(1);
     expect(maxInFlight).toBeLessThanOrEqual(PUT_CONCURRENCY);
-    expect(PUT_CONCURRENCY).toBe(24);
+    expect(PUT_CONCURRENCY).toBe(48);
   });
 
   it("drains started puts on asset failure and skips queued assets, HTML, cleanup and publication", async () => {
@@ -757,7 +821,7 @@ describe("deploy", () => {
     expect(finished).toBe(PUT_CONCURRENCY - 1);
     expect(s.store.deletes).toEqual([]);
     expect(s.invalidations).toEqual([]);
-    expect(s.store.objects.has("site/_deploy/state.json")).toBe(false);
+    expect(s.store.objects.has(`site/_deploy/${STATE_KEY_NAME}`)).toBe(false);
   });
 
   it("joins active writes when a later upload fails after slots have refilled", async () => {
@@ -789,30 +853,30 @@ describe("deploy", () => {
     const s = setup();
     s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1 });
     await deploy(CFG, s.deps, now);
-    const previous = await s.store.get("site/_deploy/state.json");
+    const previous = await s.store.get(`site/_deploy/${STATE_KEY_NAME}`);
     expect(previous).toBeDefined();
     s.github.status[`${SHA1}...${SHA2}`] = "ahead";
     s.github.publish({ sha: SHA2, runId: 4243, files: SITE_V2 });
     const failure = new Error("invalidation failed");
     s.cdn.invalidate = async () => { throw failure; };
     await expect(deploy(CFG, s.deps, now)).rejects.toBe(failure);
-    expect(await s.store.get("site/_deploy/state.json")).toEqual(previous);
+    expect(await s.store.get(`site/_deploy/${STATE_KEY_NAME}`)).toEqual(previous);
   });
 
   it("hashes invalidated paths into CloudFront CallerReference so a retry after partial delete never collides", async () => {
     const s = setup();
     s.store.objects.set("site/stale.html", { body: Buffer.from("old"), etag: "old1" });
     s.github.publish({ sha: SHA1, runId: 4242, files: { "index.html": "<h1>v1</h1>" } });
-    // First attempt fails when persisting state.json, AFTER deleting stale.html and invalidating.
+    // First attempt fails when persisting state.ndjson.gz, AFTER deleting stale.html and invalidating.
     const origPutState = s.store.putState.bind(s.store);
     const failure = new Error("transient S3 503");
     let failOnce = true;
-    s.store.putState = async (k, b, m) => {
+    s.store.putState = async (k, b, m, opts) => {
       if (failOnce) {
         failOnce = false;
         throw failure;
       }
-      return origPutState(k, b, m);
+      return origPutState(k, b, m, opts);
     };
     await expect(deploy(CFG, s.deps, now)).rejects.toBe(failure);
     // Retry with the same sha + runId: stale.html is already gone, so the invalidated paths differ.
@@ -839,6 +903,52 @@ describe("deploy", () => {
     expect(batches).toEqual([["site/a.html", "site/b.html"]]);
     expect(mem.objects.size).toBe(0);
   });
+
+  it("diffs stale keys from state.files without listing S3 on incremental deploys and writes gzipped NDJSON state", async () => {
+    const s = setup();
+    let listCalls = 0;
+    const origList = s.store.list.bind(s.store);
+    s.store.list = async (prefix) => {
+      listCalls++;
+      return origList(prefix);
+    };
+    // Cold bootstrap (no state): lists S3 once to clean pre-existing orphans.
+    s.store.objects.set("site/orphan.html", { body: Buffer.from("orphan"), etag: "o1" });
+    s.github.publish({ sha: SHA1, runId: 4242, files: SITE_V1 });
+    expect(await deploy(CFG, s.deps, now)).toMatchObject({ outcome: "deployed", sha: SHA1, uploaded: 5, deleted: 1 });
+    expect(listCalls).toBe(1);
+
+    // State file is gzipped NDJSON: header on line 1, one [path, sha256] pair per line thereafter.
+    const rawGz = s.store.objects.get(`site/_deploy/${STATE_KEY_NAME}`)!.body;
+    const ndjsonLines = gunzipSync(rawGz).toString("utf8").trimEnd().split("\n");
+    expect(ndjsonLines).toHaveLength(1 + Object.keys(SITE_V1).length);
+    expect(JSON.parse(ndjsonLines[0]!)).toMatchObject({ schema: 2, sha: SHA1, run_id: 4242, file_count: Object.keys(SITE_V1).length });
+
+    // Incremental deploy (state.ndjson.gz present): must NOT call store.list at all, yet still deletes stale keys.
+    s.store.list = async () => {
+      throw new Error("store.list should not be called when state.files is present");
+    };
+    s.github.status[`${SHA1}...${SHA2}`] = "ahead";
+    s.github.publish({ sha: SHA2, runId: 4243, files: SITE_V2 });
+    const r2 = await deploy(CFG, s.deps, now);
+    expect(r2).toMatchObject({ outcome: "deployed", sha: SHA2, uploaded: 2, deleted: 2 });
+    expect(s.store.objects.has("site/old.html")).toBe(false);
+    expect(s.store.objects.has("site/_astro/app.Ab12Cd34.css")).toBe(false);
+  });
+
+  it("storePort.list passes an unbounded limit (not 100k) for cold bootstrap pagination", async () => {
+    const mem = new MemoryObjectStore();
+    let observedLimit: number | undefined;
+    const origList = mem.list.bind(mem);
+    mem.list = async (bucket, prefix, limit) => {
+      observedLimit = limit;
+      return origList(bucket, prefix, limit);
+    };
+    await mem.put("b", "site/index.html", "hi");
+    const sp = storePort(mem, "b");
+    expect(await sp.list("site/")).toEqual(["site/index.html"]);
+    expect(observedLimit).toBe(Number.MAX_SAFE_INTEGER);
+  });
 });
 
 describe("helpers and configuration", () => {
@@ -846,6 +956,15 @@ describe("helpers and configuration", () => {
     expect(contentType("a/b.woff2")).toBe("font/woff2");
     expect(contentType("x.unknown")).toBe("application/octet-stream");
     expect(cacheControl("robots.txt")).toBe("public, max-age=300");
+    const hashedExport = `data/content/${"a".repeat(64)}.json`;
+    expect(isHashedAsset("_astro/app.Ab12Cd34.css")).toBe(true);
+    expect(isHashedAsset(hashedExport)).toBe(true);
+    expect(isHashedAsset("data/content-manifest.json")).toBe(false);
+    expect(isHashedAsset("data/content/not-a-hash.json")).toBe(false);
+    expect(isHashedAsset(`data/content/${"A".repeat(64)}.json`)).toBe(false);
+    expect(cacheControl(hashedExport)).toBe("public, max-age=31536000, immutable");
+    expect(cacheControl("data/content-manifest.json")).toBe("public, max-age=60, must-revalidate");
+    expect(cacheControl("data/content/not-a-hash.json")).toBe("public, max-age=300");
     expect(htmlPaths("404.html")).toEqual(["/404.html", "/404"]);
     expect(htmlPaths("nodes/n 1/index.html")).toEqual(["/nodes/n%201/", "/nodes/n%201", "/nodes/n%201/index.html"]);
   });
@@ -1023,7 +1142,7 @@ describe("main handler with lib fakes", () => {
     expect(w.store.objects.get("public-site/site/_astro/app.Ab12Cd34.css")!.cacheControl).toBe("public, max-age=31536000, immutable");
     expect(w.cdn.invalidations[0]).toMatchObject({ distributionId: "E123" });
     expect(w.cdn.invalidations[0]!.paths).toEqual(expect.arrayContaining(["/", "/index.html", "/about/"]));
-    const state = JSON.parse((await w.store.get("public-site", "site/_deploy/state.json"))!.toString());
+    const state = await decodeDeployStateNdjsonGz((await w.store.get("public-site", `site/_deploy/${STATE_KEY_NAME}`))!);
     expect(state).toMatchObject({ sha: SHA1, run_id: 4242 });
 
     expect(await w.run()).toEqual({ outcome: "up-to-date", sha: SHA1 });
@@ -1061,7 +1180,7 @@ describe("main handler with lib fakes", () => {
     const w = world();
     w.publish(SHA1, 4242, SITE_V1);
     await w.run({ kind: "workflow_run", delivery: "d-1" });
-    const pointer = (await w.store.get("public-site", "site/_deploy/state.json")) ? w.pointerBody() : undefined;
+    const pointer = (await w.store.get("public-site", `site/_deploy/${STATE_KEY_NAME}`)) ? w.pointerBody() : undefined;
     w.publicPointer = pointer;
     const n = w.fetch.requests.length;
     expect(await w.run()).toEqual({ outcome: "up-to-date", sha: SHA1 });
@@ -1091,23 +1210,165 @@ describe("main handler with lib fakes", () => {
 
 describe("unpack caps and Lambda memory", () => {
   const MiB = 1024 * 1024;
-  it("leave at least four times the room the site needed on 2026-12-13, when the old caps refused every deploy", () => {
-    // Measured from that day's site.tgz: 69 MB compressed, 505 MiB of files, 20,963 files, largest file 107 MiB.
-    expect(DEFAULT_LIMITS.maxCompressedBytes).toBeGreaterThanOrEqual(4 * 69 * MiB);
-    expect(DEFAULT_LIMITS.maxTotalBytes).toBeGreaterThanOrEqual(4 * 505 * MiB);
+  const GiB = 1024 * MiB;
+  it("leave ample headroom past the 2026-12-17 >4 GiB site and lift Node's 4 GiB gunzipSync cap (#64150)", () => {
+    // Measured from 2026-12-13 (69 MB / 505 MiB) and 2026-12-17 (~597 MB compressed, >=4.13 GiB unpacked).
+    expect(DEFAULT_LIMITS.maxCompressedBytes).toBeGreaterThanOrEqual(2 * GiB);
+    expect(DEFAULT_LIMITS.maxTotalBytes).toBeGreaterThan(4 * GiB);
+    expect(DEFAULT_LIMITS.maxTotalBytes).toBeGreaterThanOrEqual(16 * GiB);
     expect(DEFAULT_LIMITS.maxFiles).toBeGreaterThanOrEqual(4 * 20_963);
     expect(DEFAULT_LIMITS.maxFileBytes).toBeGreaterThanOrEqual(4 * 107 * MiB);
+    expect(SITE_DOWNLOAD_TIMEOUT_MS).toBeGreaterThanOrEqual(120_000);
   });
 
-  it("stay within what gunzip accepts as an output cap (2^32 bytes, including the 1 MiB of slack)", () => {
-    expect(DEFAULT_LIMITS.maxTotalBytes + MiB).toBeLessThanOrEqual(2 ** 32);
-  });
-
-  it("fit in the deployer's memory: the compressed archive and the whole tar together, with half again to spare", () => {
+  it("fit in the deployer's memory under streaming unpack: compressed archive + bounded upload buffers with headroom", () => {
     const tf = readFileSync(new URL("../../modules/web-host/main.tf", import.meta.url), "utf8");
     const block = tf.slice(tf.indexOf('resource "aws_lambda_function" "deployer"'));
     const mem = Number(/memory_size\s*=\s*(\d+)/.exec(block)?.[1]);
     expect(mem).toBeGreaterThan(0);
-    expect(mem * MiB).toBeGreaterThanOrEqual(1.5 * (DEFAULT_LIMITS.maxCompressedBytes + DEFAULT_LIMITS.maxTotalBytes + MiB));
+    expect(mem * MiB).toBeGreaterThanOrEqual(2 * (DEFAULT_LIMITS.maxCompressedBytes + DEFAULT_LIMITS.maxFileBytes + MAX_INFLIGHT_UPLOAD_BYTES));
+  });
+});
+
+describe("streaming unpack and post-pack archive guard (#64150)", () => {
+  const tgz = (entries: Parameters<typeof makeTar>[0]) => gzipSync(makeTar(entries));
+
+  it("scans, hashes, selects, and extracts entries via streaming gunzip including zero-byte files", async () => {
+    const archive = tgz([
+      { name: "./", type: "5" },
+      { name: "./index.html", body: "<h1>hi</h1>" },
+      { name: "./empty.txt", body: "" },
+      { name: "./_astro/app.js", body: "console.log(1);" },
+    ]);
+    const hashes = await scanTarGz(archive);
+    expect(Object.keys(hashes).sort()).toEqual(["_astro/app.js", "empty.txt", "index.html"]);
+    expect(hashes["index.html"]).toBe(sha256hex(Buffer.from("<h1>hi</h1>")));
+    expect(hashes["empty.txt"]).toBe(sha256hex(Buffer.alloc(0)));
+
+    const selected: { path: string; text: string }[] = [];
+    for await (const f of streamSelectedTarGz(archive, new Set(["_astro/app.js", "empty.txt"]))) {
+      selected.push({ path: f.path, text: Buffer.from(f.body).toString("utf8") });
+    }
+    expect(selected).toEqual([
+      { path: "empty.txt", text: "" },
+      { path: "_astro/app.js", text: "console.log(1);" },
+    ]);
+    const single = await readTarGzEntry(archive, "index.html");
+    expect(Buffer.from(single!).toString("utf8")).toBe("<h1>hi</h1>");
+    expect(await readTarGzEntry(archive, "missing.html")).toBeUndefined();
+  });
+
+  it("rejects gzip bombs, cap violations, symlinks, duplicates, unsafe paths, and truncated archives in streaming mode", async () => {
+    await expect(scanTarGz(tgz([{ name: "../evil.html", body: "x" }]))).rejects.toThrow(/unsafe path/);
+    await expect(scanTarGz(tgz([{ name: "_deploy/state.json", body: "{}" }]))).rejects.toThrow(/reserved path/);
+    await expect(scanTarGz(tgz([{ name: "link", type: "2" }]))).rejects.toThrow(/not allowed/);
+    await expect(scanTarGz(tgz([{ name: "a.html", body: "1" }, { name: "./a.html", body: "2" }]))).rejects.toThrow(/duplicate/);
+    await expect(scanTarGz(tgz([{ name: "a.html", body: "1" }, { name: "b.html", body: "2" }]), { ...DEFAULT_LIMITS, maxFiles: 1 })).rejects.toThrow(/too many/);
+    const big = new Uint8Array(2 * 1024 * 1024);
+    await expect(scanTarGz(tgz([{ name: "a.bin", body: big }]), { ...DEFAULT_LIMITS, maxTotalBytes: 1024 * 1024 })).rejects.toThrow(/size cap/);
+    await expect(scanTarGz(tgz([{ name: "a.bin", body: big }]), { ...DEFAULT_LIMITS, maxFileBytes: 1024 })).rejects.toThrow(/too large/);
+    await expect(scanTarGz(Buffer.from("not gzip"))).rejects.toThrow(/gunzip/);
+    // Post-EOF trailing zero bomb (> 1 MiB after the 512-byte zero marker).
+    const trailingBomb = Buffer.concat([makeTar([{ name: "ok.html", body: "ok" }]), Buffer.alloc(2 * 1024 * 1024)]);
+    await expect(scanTarGz(gzipSync(trailingBomb))).rejects.toThrow(/size cap/);
+  });
+
+  it("handles >4 GiB logical tar streams past 2^32 bytes without 32-bit wraparound or buffering", async () => {
+    const MiB = 1024 * 1024;
+    const chunk = new Uint8Array(MiB); // reused 1 MiB chunk so the test allocates O(1) RAM
+    const fileSize = 256 * MiB; // 17 files * 256 MiB = 4.25 GiB (> 2^32)
+    const fileCount = 17;
+    function makeHeader(name: string, size: number): Uint8Array {
+      const h = new Uint8Array(512);
+      const put = (off: number, len: number, s: string) => h.set(new TextEncoder().encode(s).subarray(0, len), off);
+      put(0, 100, name);
+      put(100, 8, "0000644\0");
+      put(108, 8, "0000000\0");
+      put(116, 8, "0000000\0");
+      put(124, 12, `${size.toString(8).padStart(11, "0")}\0`);
+      put(136, 12, "00000000000\0");
+      h[156] = "0".charCodeAt(0);
+      put(257, 6, "ustar\0");
+      put(263, 2, "00");
+      for (let i = 148; i < 156; i++) h[i] = 0x20;
+      let sum = 0;
+      for (const b of h) sum += b;
+      put(148, 8, `${sum.toString(8).padStart(6, "0")}\0 `);
+      return h;
+    }
+    async function* syntheticOver4GiBTar(): AsyncGenerator<Uint8Array> {
+      for (let i = 0; i < fileCount; i++) {
+        yield makeHeader(`./chunk-${i}.bin`, fileSize);
+        for (let m = 0; m < fileSize / MiB; m++) yield chunk;
+      }
+      yield new Uint8Array(1024);
+    }
+    let seen = 0;
+    for await (const entry of streamRawTar(syntheticOver4GiBTar(), DEFAULT_LIMITS, { hashAll: false })) {
+      seen++;
+      expect(entry.path).toMatch(/^chunk-\d+\.bin$/);
+    }
+    // hashAll: false + no selected yields 0 entries while still validating all 4.25 GiB; confirm cap enforcement too.
+    expect(seen).toBe(0);
+    await expect((async () => {
+      for await (const _ of streamRawTar(syntheticOver4GiBTar(), { ...DEFAULT_LIMITS, maxTotalBytes: 4 * 1024 * MiB }, {})) {
+        // drain
+      }
+    })()).rejects.toThrow(/size cap/);
+  });
+
+  it("uploadStreamPhase bounds concurrency and in-flight bytes, drains started puts, and stops the iterator on failure", async () => {
+    const failure = new Error("stream put boom");
+    let pulled = 0;
+    let closed = false;
+    async function* gen() {
+      try {
+        for (let i = 0; i < 10; i++) {
+          pulled++;
+          yield { path: `${i}.js`, body: new Uint8Array(100) };
+        }
+      } finally {
+        closed = true;
+      }
+    }
+    let active = 0;
+    let peak = 0;
+    let settled = 0;
+    let started = 0;
+    await expect(uploadStreamPhase(gen(), async (file) => {
+      started++;
+      peak = Math.max(peak, ++active);
+      try {
+        await new Promise<void>((resolve) => setTimeout(resolve, file.path === "1.js" ? 1 : 5));
+        if (file.path === "1.js") throw failure;
+      } finally {
+        active--;
+        settled++;
+      }
+    }, 3, 250)).rejects.toBe(failure);
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(closed).toBe(true);
+    expect(pulled).toBeLessThan(10);
+    expect(settled).toBe(started);
+  });
+
+  it("measureSiteOutput validates site/dist + site.tgz against site-deployer limits", () => {
+    const dir = mkdtempSync(join(tmpdir(), "site-guard-"));
+    try {
+      const dist = join(dir, "dist");
+      const archive = join(dir, "site.tgz");
+      writeFileSync(archive, Buffer.alloc(1024));
+      mkdirSync(dist);
+      writeFileSync(join(dist, "index.html"), "<h1>ok</h1>");
+      const ok = measureSiteOutput(dist, archive);
+      expect(ok.violations).toEqual([]);
+      expect(ok.stats.fileCount).toBe(1);
+
+      const fail = measureSiteOutput(dist, archive, { ...DEFAULT_LIMITS, maxTotalBytes: 5, maxCompressedBytes: 512 });
+      expect(fail.violations.some((v) => v.includes("compressed size"))).toBe(true);
+      expect(fail.violations.some((v) => v.includes("uncompressed bytes"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
