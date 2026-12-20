@@ -9,10 +9,15 @@ import type { ProgressReporter } from "./cli-progress.ts";
 import { checkFindingMissionScope } from "./finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "./follow-ups.ts";
 import { parseFrontMatter } from "./frontmatter.ts";
+import { PIN_ID } from "./ids.ts";
 import { err, type Issue } from "./issues.ts";
 import { TASK_KINDS, type TaskKind } from "./model.ts";
 import type { Policy } from "./policy.ts";
-import { checkPr, parseBranch, parsePrForm, type CommitInput, type PrFile } from "./pr.ts";
+import { checkPr, MAX_PR_COMMITS, parseBranch, parsePrForm, type CommitInput, type PrFile } from "./pr.ts";
+import { WITNESS_PATH_RE } from "./schema.ts";
+
+/** Fail-fast upper bound on commits in `mergeBase..HEAD` before walking commit logs or blobs (#54206). */
+export const MAX_PRESUBMIT_COMMITS = Math.max(MAX_PR_COMMITS, 200);
 
 /** Rules of the gate that a local run cannot see. Printed after every run so a pass is not read as more than it is. */
 export const NOT_CHECKED = [
@@ -29,6 +34,8 @@ export interface PresubmitInput {
   files: PrFile[];
   /** Text of added and changed text files (path to text), for the follow-up rules. */
   contents: Record<string, string>;
+  validPins?: ReadonlySet<string>;
+  evidenceFiles?: readonly string[];
   /** The task's kind, for the path rules. Undefined: the path rules of the kind are not applied. */
   taskKind?: TaskKind;
   /** Clock (ISO 8601) for the follow-up `created` bound; defaults to the current time. */
@@ -49,7 +56,7 @@ export function presubmit(input: PresubmitInput, policy: Policy): PresubmitResul
   const r = checkPr({
     branch: input.branch, title: input.title, body: input.body, commits: input.commits, files: input.files,
     form: parsePrForm(input.body), taskKind: input.taskKind, taskKindUnverified: input.taskKind === undefined,
-    contents: input.contents,
+    contents: input.contents, validPins: input.validPins, evidenceFiles: input.evidenceFiles,
   }, policy);
   errors.push(
     ...r.issues,
@@ -136,11 +143,58 @@ export function presubmitFromGit(o: PresubmitGitOptions, policy: Policy): Presub
   }
   if (o.kind !== undefined && !(TASK_KINDS as readonly string[]).includes(o.kind)) throw new PresubmitUsageError(`unknown task kind ${o.kind}`);
   o.progress?.phase("reading commits");
-  const shas = git(o.root, ["rev-list", "--reverse", `${mergeBase}..${head}`]).toString("utf8").split("\n").filter(Boolean);
-  const commits = shas.map((sha) => ({ sha, message: git(o.root, ["log", "-1", "--format=%B", sha]).toString("utf8") }));
+  const countRaw = git(o.root, ["rev-list", "--count", `${mergeBase}..${head}`]).toString("utf8").trim();
+  const commitCount = Number.parseInt(countRaw, 10);
+  if (!Number.isFinite(commitCount)) {
+    throw new PresubmitUsageError(`cannot count commits between ${base} and ${head}`);
+  }
+  const policyMaxCommits = (policy as { pr?: { max_commits?: number } }).pr?.max_commits;
+  const maxCommits = Math.max(typeof policyMaxCommits === "number" ? policyMaxCommits : MAX_PR_COMMITS, MAX_PRESUBMIT_COMMITS);
+  if (commitCount > maxCommits) {
+    let hint = base === "upstream/main"
+      ? `fetch ${base} or pass --base=<ref>`
+      : `fetch ${base} or pass --base=upstream/main (or --base=<ref>)`;
+    if (base !== "upstream/main") {
+      const up = spawnSync("git", ["rev-list", "--count", `--max-count=${maxCommits + 1}`, `upstream/main..${head}`], {
+        cwd: o.root,
+        encoding: "utf8",
+      });
+      if (up.status === 0) {
+        const upCount = Number.parseInt(up.stdout.trim(), 10);
+        if (Number.isFinite(upCount) && upCount <= maxCommits) {
+          hint = `fetch ${base} or pass --base=upstream/main (upstream/main is ${upCount} commit(s) behind HEAD)`;
+        }
+      }
+    }
+    throw new PresubmitUsageError(
+      `branch has ${commitCount} commits ahead of ${base} (presubmit bound: ${maxCommits}; PRs allow at most ${MAX_PR_COMMITS}); ${base} may be stale — ${hint}`,
+    );
+  }
+  const commits: CommitInput[] = [];
+  if (commitCount > 0) {
+    const rawLog = git(o.root, ["log", "--reverse", "--format=%H%x00%B", "-z", `${mergeBase}..${head}`]).toString("utf8");
+    const parts = rawLog.split("\0");
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const sha = parts[i];
+      if (!sha) continue;
+      commits.push({ sha, message: parts[i + 1] ?? "" });
+    }
+  }
   const { files, contents } = changedFiles(o.root, mergeBase, head, o.progress);
+  const witnessDirs = files.flatMap(({ path }) => WITNESS_PATH_RE.exec(path)?.[1] ?? []);
+  let validPins: Set<string> | undefined;
+  let evidenceFiles: string[] | undefined;
+  if (witnessDirs.length) {
+    const paths = (ref: string, dirs: string[]) =>
+      git(o.root, ["ls-tree", "-rz", "--name-only", ref, "--", ...dirs]).toString("utf8").split("\0").filter(Boolean);
+    validPins = new Set(paths(mergeBase, ["baseline"]).flatMap((path) => {
+      const id = /^baseline\/(?:R\d+|external)\/([^/]+)\.md$/.exec(path)?.[1];
+      return id && PIN_ID.test(id) ? [id] : [];
+    }));
+    evidenceFiles = paths(head, witnessDirs);
+  }
   o.progress?.phase(`checking pull request rules (${commits.length} commit(s), ${files.length} file(s))`);
-  return presubmit({ branch, title: o.title, body: o.body, commits, files, contents, taskKind: (o.kind as TaskKind | undefined) ?? taskKindOf(o.root, branch) }, policy);
+  return presubmit({ branch, title: o.title, body: o.body, commits, files, contents, validPins, evidenceFiles, taskKind: (o.kind as TaskKind | undefined) ?? taskKindOf(o.root, branch) }, policy);
 }
 
 /** The kind of the branch's task, when the repository holds the task file (`tasks/<TASK-id>.md`). */
