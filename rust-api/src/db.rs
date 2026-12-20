@@ -1,4 +1,4 @@
-//! SQLite access (ADR 0002): WAL, busy_timeout = 5000, BEGIN IMMEDIATE per mutation. Mirrors api/src/db.ts.
+//! SQLite access (ADR 0002): WAL, busy_timeout = 5000, BEGIN IMMEDIATE per mutation.
 //!
 //! `Db` is one request's hold on a connection. The API has one writer connection; a request that may write holds it from
 //! its first statement to its last, except during outbound calls. That gives what TypeScript has from its single thread:
@@ -109,8 +109,11 @@ impl Db {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
             let (mut rows, mut out) = (s.raw_query(), vec![]);
+            // Found at the first row: a statement without rows never looks for its columns.
+            let mut columns = None;
             while let Some(r) = rows.next()? {
-                out.push(T::from_row(&Row(r))?);
+                let columns = match &columns { Some(c) => c, None => columns.insert(T::columns(r.as_ref())?) };
+                out.push(T::from_row(&Row(r), columns)?);
             }
             Ok(out)
         })
@@ -133,7 +136,7 @@ impl Db {
             let mut s = c.prepare_cached(sql)?;
             params.bind(&mut s)?;
             let mut rows = s.raw_query();
-            Ok(rows.next()?.map(|r| T::from_row(&Row(r))).transpose()?)
+            Ok(rows.next()?.map(|r| T::from_row(&Row(r), &T::columns(r.as_ref())?)).transpose()?)
         })
     }
     /// The first column of the first row of a `COUNT(*)` or similar; 0 without a row or for NULL.
@@ -310,17 +313,34 @@ impl<'a> AsRef<Statement<'a>> for Row<'a> {
 /// A result row. Implemented for single values, tuples (by position), `Value` (an object with every column, in order)
 /// and the structs made with `row!` (by column name).
 pub trait FromRow: Sized {
-    fn from_row(r: &Row) -> rusqlite::Result<Self>;
+    /// What is worked out once per statement and then used for each of its rows: for a `row!` struct, where its columns
+    /// are in the result. Looking a column up by name compares it with every column of the statement, which for each field
+    /// of each row was a visible part of every large read. `()` for a type that reads by position.
+    type Columns;
+    fn columns(statement: &Statement) -> rusqlite::Result<Self::Columns>;
+    /// `columns`: the answer of `Self::columns` for the statement of this row.
+    fn from_row(r: &Row, columns: &Self::Columns) -> rusqlite::Result<Self>;
+}
+
+/// The two items of a `FromRow` that reads by position or by name on its own: nothing is worked out per statement.
+#[macro_export]
+macro_rules! no_columns {
+    () => {
+        type Columns = ();
+        fn columns(_: &rusqlite::Statement) -> rusqlite::Result<()> {
+            Ok(())
+        }
+    };
 }
 
 macro_rules! single {
-    ($($t:ty),*) => { $(impl FromRow for $t { fn from_row(r: &Row) -> rusqlite::Result<Self> { r.get(0) } })* };
+    ($($t:ty),*) => { $(impl FromRow for $t { no_columns!(); fn from_row(r: &Row, (): &()) -> rusqlite::Result<Self> { r.get(0) } })* };
 }
 single!(i64, f64, String, Option<i64>, Option<f64>, Option<String>);
 
 macro_rules! tuple {
     ($($t:ident $i:tt),*) => {
-        impl<$($t: FromSql),*> FromRow for ($($t,)*) { fn from_row(r: &Row) -> rusqlite::Result<Self> { Ok(($(r.get($i)?,)*)) } }
+        impl<$($t: FromSql),*> FromRow for ($($t,)*) { no_columns!(); fn from_row(r: &Row, (): &()) -> rusqlite::Result<Self> { Ok(($(r.get($i)?,)*)) } }
     };
 }
 tuple!(A 0, B 1);
@@ -332,7 +352,8 @@ tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
 impl FromRow for Value {
-    fn from_row(r: &Row) -> rusqlite::Result<Self> {
+    no_columns!();
+    fn from_row(r: &Row, (): &()) -> rusqlite::Result<Self> {
         let s = r.as_ref();
         let mut o = Map::with_capacity(s.column_count());
         for i in 0..s.column_count() {
@@ -363,8 +384,14 @@ macro_rules! row {
         #[serde(default)]
         $v struct $name { $($(#[$fm])* $fv $f: $t),* }
         impl $crate::db::FromRow for $name {
-            fn from_row(r: &$crate::db::Row) -> rusqlite::Result<Self> {
-                Ok(Self { $($f: r.get(stringify!($f).trim_start_matches("r#"))?),* })
+            // One index per field, in the order of the fields: the destructuring below fails to compile otherwise.
+            type Columns = [usize; [$(stringify!($f)),*].len()];
+            fn columns(statement: &rusqlite::Statement) -> rusqlite::Result<Self::Columns> {
+                Ok([$(statement.column_index(stringify!($f).trim_start_matches("r#"))?),*])
+            }
+            fn from_row(r: &$crate::db::Row, columns: &Self::Columns) -> rusqlite::Result<Self> {
+                let [$($f),*] = *columns;
+                Ok(Self { $($f: r.get($f)?),* })
             }
         }
     )* };
@@ -384,8 +411,8 @@ pub fn number(n: f64) -> Sql {
     if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 { Sql::Integer(n as i64) } else { Sql::Real(n) }
 }
 
-/// A JSON value as a parameter, as `normalizeBindParams` of api/src/sqlite-client.ts binds it: a missing key is NULL, a boolean
-/// 1 or 0, and a list or an object is refused. node:sqlite binds every number as a REAL: a TEXT column gets "1.0" for 1.
+/// A JSON value as a parameter: a missing key is NULL, a boolean 1 or 0, and a list or an object is refused. Every number is bound as
+/// a REAL, so that a TEXT column gets "1.0" for 1, as in the rows that are there.
 pub fn bind(v: Option<&Value>) -> Res<Sql> {
     Ok(match v {
         None | Some(Value::Null) => Sql::Null,
@@ -424,9 +451,26 @@ pub fn is_unique_violation(e: &rusqlite::Error) -> bool {
 
 // ---- opening ----------------------------------------------------------------------------------------------------
 
-fn tune(c: &Connection) -> rusqlite::Result<()> {
+/// Page cache budget per connection (negative = KiB): 64 MiB for writer, 16 MiB for readers.
+pub const WRITER_CACHE_KIB: i64 = -65_536;
+pub const READER_CACHE_KIB: i64 = -16_384;
+
+/// Connection options for opening the writer database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DbOptions {
+    /// Override `PRAGMA wal_autocheckpoint` (pages). `Some(0)`: only Litestream checkpoints, and the WAL grows while it is down.
+    pub wal_autocheckpoint: Option<u32>,
+}
+
+fn tune(c: &Connection, reader: bool) -> rusqlite::Result<()> {
+    let cache = if reader { READER_CACHE_KIB } else { WRITER_CACHE_KIB };
     // rusqlite's build turns foreign keys on by default; Bun's does not. No table declares one.
-    c.execute_batch("PRAGMA foreign_keys = OFF")?;
+    // `synchronous` stays FULL, SQLite's default: an answered write (points, the audit chain) survives a power cut.
+    c.execute_batch(&format!(
+        "PRAGMA foreign_keys = OFF;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = {cache};"
+    ))?;
     c.busy_timeout(Duration::from_millis(5000))?;
     c.set_prepared_statement_cache_capacity(512);
     Ok(())
@@ -434,10 +478,18 @@ fn tune(c: &Connection) -> rusqlite::Result<()> {
 
 /// The writer: opens or creates the database and brings its schema up to date.
 pub fn open_db(path: Option<&Path>) -> Res<Shared> {
+    open_db_with(path, DbOptions::default())
+}
+
+/// The writer with explicit SQLite connection options (e.g. `wal_autocheckpoint = Some(0)` under Litestream).
+pub fn open_db_with(path: Option<&Path>, opts: DbOptions) -> Res<Shared> {
     let c = match path { Some(p) => Connection::open(p)?, None => Connection::open_in_memory()? };
-    tune(&c)?;
+    tune(&c, false)?;
     if path.is_some() {
         c.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        if let Some(pages) = opts.wal_autocheckpoint {
+            c.execute_batch(&format!("PRAGMA wal_autocheckpoint = {pages}"))?;
+        }
     }
     let shared = Arc::new(Mutex::new(c));
     migrate(&Db::hold(&shared))?;
@@ -448,15 +500,41 @@ pub fn open_db(path: Option<&Path>) -> Res<Shared> {
 pub fn open_image(image: &[u8]) -> Res<Shared> {
     let mut c = Connection::open_in_memory()?;
     c.deserialize_read_exact("main", image, image.len(), false)?;
-    tune(&c)?;
+    tune(&c, false)?;
     Ok(Arc::new(Mutex::new(c)))
 }
 
 /// One of the pool of read-only connections.
 pub fn open_reader(path: &Path) -> Res<Shared> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    tune(&c)?;
+    tune(&c, true)?;
     Ok(Arc::new(Mutex::new(c)))
+}
+
+/// The database of the server, for a command that runs beside it: neither created nor migrated here.
+pub fn open_existing(path: &Path) -> Res<Shared> {
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    tune(&c, false)?;
+    // The server holds the writer for most of a content import (40 s): an operator's `pause` has to get through all the same.
+    c.busy_timeout(Duration::from_secs(90))?;
+    let shared = Arc::new(Mutex::new(c));
+    require_schema(&shared)?;
+    Ok(shared)
+}
+
+/// A command that runs beside the server works on every schema that the server works on, except one that it would migrate first.
+/// A newer one is there after `shrincs-release back`: migrations only add (ADR 5100).
+pub fn require_schema(source: &Shared) -> Res {
+    let (version, own) = (schema_version(source)?, MIGRATIONS.len() as i64);
+    if version < own {
+        return Err(Error::Internal(format!("the database has schema {version}, this release {own}: the server of this release has to run first")));
+    }
+    Ok(())
+}
+
+/// How many migrations the database has seen.
+pub fn schema_version(source: &Shared) -> Res<i64> {
+    Db::hold(source).get::<i64>("SELECT version FROM schema_version", [])?.ok_or_else(|| Error::Internal("the database has no schema version".into()))
 }
 
 pub fn migrate(db: &Db) -> Res {
@@ -479,12 +557,26 @@ mod tests {
     use super::*;
     use crate::util::{Category, fail};
 
-    /// The same SQLite as Bun 1.4.5: another version may return rows in another order (PORTING.md).
+    /// The same SQLite as Bun 1.4.5: another version may return rows in another order.
     #[test]
     fn version() {
         let shared = open_db(None).unwrap();
         let v = Db::hold(&shared).get::<(String, String)>("SELECT sqlite_version(), sqlite_source_id()", []).unwrap().unwrap();
         assert_eq!(v, ("3.54.1".into(), "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76".into()));
+    }
+
+    /// A committed write is on the disk, and the checkpoints are SQLite's unless the host says otherwise.
+    #[test]
+    fn durability() {
+        let dir = std::env::temp_dir().join(format!("shrincs-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pragma = |s: &Shared, name: &str| s.lock().query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        for (file, set, pages) in [("a.sqlite", None, 1000), ("b.sqlite", Some(0), 0), ("c.sqlite", Some(5000), 5000)] {
+            let writer = open_db_with(Some(&dir.join(file)), DbOptions { wal_autocheckpoint: set }).unwrap();
+            assert_eq!((pragma(&writer, "synchronous"), pragma(&writer, "wal_autocheckpoint"), pragma(&writer, "mmap_size")), (2, pages, 0));
+            assert_eq!(pragma(&open_reader(&dir.join(file)).unwrap(), "synchronous"), 2);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What node:sqlite under Bun 1.4.5 stores and gives back.
